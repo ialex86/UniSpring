@@ -61,7 +61,13 @@ namespace UniSpring.DependencyInjection.Editor
                 text.Append("    [global::UnityEngine.Scripting.Preserve]\n    internal static class AotHints\n    {\n");
                 text.Append("        [global::UnityEngine.Scripting.Preserve]\n        private static void Keep()\n        {\n");
                 foreach (var hint in hints)
-                    text.Append("            new ").Append(TypeName(hint)).Append("(null);\n");
+                {
+                    if (hint.IsGenericType && hint.GetGenericTypeDefinition().FullName == "UniSpring.Background.Pending`1")
+                        text.Append("            global::UniSpring.Background.AsyncAotHints.Keep<")
+                            .Append(TypeName(hint.GetGenericArguments()[0])).Append(">();\n");
+                    else
+                        text.Append("            new ").Append(TypeName(hint)).Append("(null);\n");
+                }
                 text.Append("        }\n    }\n");
             }
 

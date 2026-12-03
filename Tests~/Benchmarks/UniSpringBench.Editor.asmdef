@@ -1,0 +1,8 @@
+{
+    "name": "UniSpringBench.Editor",
+    "rootNamespace": "UniSpringBench",
+    "references": ["UniSpring.Background", "UniSpring.Background.Testing", "UniSpring.DependencyInjection"],
+    "includePlatforms": ["Editor"],
+    "autoReferenced": false,
+    "defineConstraints": ["UNITY_INCLUDE_TESTS"]
+}

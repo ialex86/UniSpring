@@ -61,6 +61,15 @@ bean takes in its constructor or an `[Autowired]` member. Not covered: events of
 a value type (`IEventListener<SomeStruct>`) and repositories or catalogs of
 value types; use classes for those.
 
+For `[Async]`, the generator also emits closed-generic AOT hints for each
+non-generic advised method returning `Pending<T>`. `T` must be a reference type
+visible from the generated assembly. Open generic `[Async]` methods are not
+supported for IL2CPP and fail generation with a descriptive error. Regenerate
+proxies after adding a new result type. The macOS high-stripping player smoke
+checks two user result types (one in another asmdef) through generated interface proxies.
+It also calls a combined `[Async]`/`[Transactional]` method through the proxy
+and checks success, failure and cancellation after shutdown with high stripping.
+
 ## Explicit transactions still work
 
 `ITransactionManager.Run` / `RunAsync` remain available on every backend; see

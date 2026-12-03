@@ -1,8 +1,39 @@
+using System;
 using System.Collections.Generic;
 using UniSpring.DependencyInjection;
+using UniSpring.Background;
+using UniSpring.Transactions;
 
 namespace UniSpringSmoke
 {
+    public sealed class SmokeResult { public string Value; }
+
+    public interface IAsyncSmoke
+    {
+        Pending<SmokeResult> Build(string value);
+        Pending<SmokeOther> Other();
+        Pending<SmokeResult> Fail();
+        Pending<SmokeResult> Throw();
+    }
+
+    [Service]
+    public sealed class AsyncSmoke : IAsyncSmoke
+    {
+        [Async]
+        [Transactional]
+        public Pending<SmokeResult> Build(string value) => Pending.Of(new SmokeResult { Value = value });
+
+        [Async]
+        public Pending<SmokeOther> Other() => Pending.Of(new SmokeOther { Value = 42 });
+
+        [Async]
+        public Pending<SmokeResult> Fail() => Pending.Failed<SmokeResult>(new InvalidOperationException("expected smoke failure"));
+
+        [Async]
+        [Transactional(RollbackOnError = true)]
+        public Pending<SmokeResult> Throw() => throw new InvalidOperationException("expected transactional failure");
+    }
+
     public enum SmokeKind
     {
         Alpha,

@@ -37,7 +37,7 @@ MyGame.Vehicle = Warn
 MyGame.Vehicle.Engine = Error
 ```
 
-Lookup order: full source, file name, each enclosing dotted scope, then root.
+Lookup order: full source, each enclosing dotted scope, then root.
 A longer prefix wins.
 
 ## Configuration file
@@ -103,8 +103,8 @@ sinks.Noisy.Service = none
 sinks.MyGame.Audit = FileLogSink
 ```
 
-Lookup order is the same as for levels: full source, file name, enclosing
-scope, then the global `sinks` value.
+Lookup order is the same as for levels: full source, enclosing scope, then
+the global `sinks` value.
 
 Rules:
 

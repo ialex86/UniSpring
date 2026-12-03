@@ -7,8 +7,7 @@ using UniSpring.Logging.Dto;
 namespace UniSpring.Logging.Services
 {
     /// <summary>
-    /// Effective level of a source. Lookup order: the full dotted source, its
-    /// file name (backwards-compatible keys), then each enclosing scope
+    /// Effective level of a source. Lookup order: the full dotted source, then each enclosing scope
     /// (<c>Inventory.Presentation</c>, <c>Inventory</c>), then root.
     /// Thread-safe: settings and their cache are swapped together.
     /// </summary>
@@ -52,8 +51,6 @@ namespace UniSpring.Logging.Services
             var levels = settings.ClassLevels;
             if (levels.TryGetValue(source, out var exact))
                 return exact;
-            if (levels.TryGetValue(GameLogSource.ShortName(source), out var byFile))
-                return byFile;
             for (var scope = GameLogSource.ParentOf(source); scope != null; scope = GameLogSource.ParentOf(scope))
             {
                 if (levels.TryGetValue(scope, out var byScope))

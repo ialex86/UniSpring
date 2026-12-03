@@ -35,7 +35,7 @@ These instructions apply to work on this repository. Projects consuming UniSprin
 
 - Read the relevant guide and implementation before changing API behavior. Do not silently change lifecycle, ownership, selection, proxy or transaction semantics.
 - Keep changes local to the relevant subsystem. Prefer adding a focused implementation or test over changing unrelated infrastructure.
-- Preserve the public API unless the task explicitly requests a breaking change. Update documentation when observable behavior changes.
+- Keep public contracts minimal and coherent; breaking changes are allowed during active development when they simplify a flawed API. Update documentation when observable behavior changes.
 - Add focused NUnit EditMode regression tests for changes and failure paths. Test business logic with ordinary objects/fakes; test container integration separately.
 - Run `Tests~/run-tests.sh /path/to/Unity` when a Unity installation is available. State exactly which tests and player builds ran; do not claim IL2CPP verification without a real build.
 - Keep the package dependency-free unless a dependency is explicitly approved. Do not add generated binaries, local Unity caches, credentials or test artifacts.

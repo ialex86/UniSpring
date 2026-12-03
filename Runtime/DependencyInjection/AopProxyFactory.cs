@@ -184,6 +184,19 @@ namespace UniSpring.DependencyInjection
                     chain.Add(interceptor);
             }
 
+            // A scope opened before [Async] would close immediately after enqueue, before its body runs.
+            var asyncIndex = chain.FindIndex(interceptor =>
+                interceptor.GetType().FullName == "UniSpring.Background.AsyncInterceptor");
+            if (asyncIndex > 0)
+            {
+                for (var index = 0; index < asyncIndex; index++)
+                    if (chain[index] is ScopeInterceptor)
+                        throw new NotSupportedException("UniSpring DI: [Async] " +
+                            targetMethod.DeclaringType?.FullName + "." + targetMethod.Name +
+                            " must run before scope/transaction advice so its scope covers the body; " +
+                            "give the other interceptor an order after AsyncInterceptor (-10000).");
+            }
+
             return chain.ToArray();
         }
 

@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Linq;
 using NUnit.Framework;
+using UniSpring.Background;
 using UniSpring.DependencyInjection.Editor;
 using UnityEngine.TestTools;
 
@@ -155,6 +156,26 @@ namespace UniSpring.DependencyInjection.Tests
             public NeedsGearboxes(StrategyRegistry<Gear, IGearbox> gearboxes)
             {
             }
+        }
+
+        public sealed class AsyncValue { public string Text; }
+
+        public interface IAsyncProbe { Pending<AsyncValue> Make(); }
+
+        [Service]
+        public sealed class AsyncProbe : IAsyncProbe
+        {
+            [Async]
+            public Pending<AsyncValue> Make() => Pending.Of(new AsyncValue { Text = "ok" });
+        }
+
+        [Test]
+        public void Async_Result_Gets_A_Closed_Generic_Aot_Hint()
+        {
+            var hints = ProxyGenerator.AotTypes(typeof(GeneratedProxyTests).Assembly);
+            CollectionAssert.Contains(hints, typeof(Pending<AsyncValue>));
+            var source = ProxySourceWriter.Write("Game", new Type[0], hints, ProxySourceWriter.PlayerGuard);
+            StringAssert.Contains("global::UniSpring.Background.AsyncAotHints.Keep<global::UniSpring.DependencyInjection.Tests.GeneratedProxyTests.AsyncValue>();", source);
         }
 
         [Test]

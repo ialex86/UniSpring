@@ -154,7 +154,8 @@ namespace UniSpring.Background
     /// Told on the main thread when the computation has left the scheduler and no work of it runs any more: the
     /// place to free what its rounds used (native arrays, pooled buffers). A component is told at the first step
     /// after Unity destroyed it — so free such memory here, not in <c>OnDestroy</c>, where a round may still be
-    /// in flight. Not told when its last round did not end in time (the memory is then left alone).
+    /// in flight. A round missing the shutdown deadline is released later on the main thread once its work
+    /// really ends; a permanently stuck round cannot be released safely.
     /// </summary>
     public interface IBackgroundReleased
     {
@@ -189,12 +190,18 @@ namespace UniSpring.Background
     {
         /// <summary>
         /// Runs <paramref name="computation"/> (a class with <see cref="BackgroundAttribute"/>) until the result is
-        /// disposed: a round in flight is waited for and not applied, then the buffers are released.
+        /// disposed: its round in flight is cancelled without blocking the frame, never applied, and its buffers
+        /// are released when all work has really ended.
         /// </summary>
         IDisposable Add(object computation);
 
-        /// <summary>Calls <paramref name="done"/> on the main thread once the jobs are through.</summary>
-        void Once(JobHandle jobs, Action done);
+        /// <summary>
+        /// On a normal frame <paramref name="done"/> owns the finished job's resources. After shutdown, only
+        /// <paramref name="cleanup"/> runs on the main thread after Complete; it must not use the stopped container.
+        /// The callbacks are mutually exclusive. Pass cleanup for native buffers that must be disposed even
+        /// when their job completes after the container stops; omit it for jobs without owned resources.
+        /// </summary>
+        void Once(JobHandle jobs, Action done, Action cleanup = null);
     }
 
     /// <summary>What a computation may ask about its own rounds.</summary>

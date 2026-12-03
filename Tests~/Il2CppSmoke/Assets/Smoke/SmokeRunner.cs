@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using ShopExample;
 using UniSpring.Data;
 using UniSpring.DependencyInjection;
+using UniSpring.Background;
 using UnityEngine;
 
 namespace UniSpringSmoke
@@ -18,6 +19,8 @@ namespace UniSpringSmoke
 
         private IEnumerator Start()
         {
+            var asyncComplete = 0;
+            var asyncMainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
             try
             {
                 RuntimeContext.Get<IDocumentReset>().DeleteAll();
@@ -53,6 +56,38 @@ namespace UniSpringSmoke
                 var store = RuntimeContext.Get<IDocumentStore>() as FileDocumentStore;
                 Check("file store installed", store != null);
                 Check("saves reach the disk", store != null && store.WaitForDisk(TimeSpan.FromSeconds(5)));
+
+                var asyncService = RuntimeContext.Get<IAsyncSmoke>();
+                Check("[Async] service is a generated proxy", asyncService is GeneratedProxy);
+                asyncService.Build("background").Then(result =>
+                {
+                    Check("[Async] background result", result.Value == "background");
+                    Check("[Async] Then on main thread", System.Threading.Thread.CurrentThread.ManagedThreadId == asyncMainThread);
+                    asyncComplete++;
+                });
+                asyncService.Other().Then(result =>
+                {
+                    Check("[Async] second closed generic", result.Value == 42);
+                    asyncComplete++;
+                });
+                asyncService.Fail().Catch(failure =>
+                {
+                    Check("[Async] expected failure", failure.Message == "expected smoke failure");
+                    Check("[Async] Catch on main thread", System.Threading.Thread.CurrentThread.ManagedThreadId == asyncMainThread);
+                    asyncComplete++;
+                });
+                asyncService.Throw().Catch(failure =>
+                {
+                    Check("[Async]+[Transactional] propagates exception", failure.Message == "expected transactional failure");
+                    asyncComplete++;
+                });
+                asyncService.Build("discard").Then(result => m_Failures.Add("discarded callback ran")).Discard();
+                RuntimeContext.Get<IBackgroundSettings>().Apply(new BackgroundSettings { mode = BackgroundSettings.ModeInline });
+                asyncService.Build("inline").Then(result =>
+                {
+                    Check("[Async] inline result", result.Value == "inline");
+                    asyncComplete++;
+                });
             }
             catch (Exception exception)
             {
@@ -61,12 +96,20 @@ namespace UniSpringSmoke
 
             for (var frame = 0; frame < 10; frame++)
                 yield return null;
+            for (var frame = 0; frame < 120 && asyncComplete < 5; frame++)
+                yield return null;
+            Check("[Async] callbacks completed", asyncComplete == 5);
             try
             {
                 var counters = RuntimeContext.Get<SmokeCounters>();
                 Check("lifecycle started once", counters.Starts == 1);
                 Check("ticks run", counters.Ticks >= 5);
                 Check("injected enum-keyed registry", counters.Strategy == "alpha");
+                var afterStop = RuntimeContext.Get<IAsyncSmoke>();
+                RuntimeContext.Current.Dispose();
+                var refused = afterStop.Build("after stop");
+                Check("[Async] call after shutdown is cancelled", refused.IsDone && refused.IsCancelled &&
+                    refused.Failure is OperationCanceledException);
             }
             catch (Exception exception)
             {

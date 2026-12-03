@@ -20,7 +20,7 @@ namespace UniSpring.Logging.Dto
 
         /// <summary>
         /// Per-source sink selection. Keys follow the same lookup rules as
-        /// <see cref="ClassLevels"/>: full source, file name, enclosing scope.
+        /// <see cref="ClassLevels"/>: full source, then enclosing scope.
         /// </summary>
         public Dictionary<string, string> SourceSinkSelections { get; } =
             new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);

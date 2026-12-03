@@ -3,14 +3,31 @@ using System.Collections.Concurrent;
 using System.Reflection;
 using UniSpring.Background.Internal;
 using UniSpring.DependencyInjection;
+using UnityEngine.Scripting;
 
 namespace UniSpring.Background
 {
+    /// <summary>Called only by generated player code to compile closed [Async] reflection factories for AOT.</summary>
+    [Preserve]
+    public static class AsyncAotHints
+    {
+        [Preserve]
+        public static void Keep<T>() where T : class
+        {
+            // Never executed: the preserved generated caller forces IL2CPP to compile both closed constructors.
+            var call = new AsyncCall<T>();
+            var pending = new Pending<T>(null);
+            if (call == null || pending == null)
+                throw new InvalidOperationException();
+        }
+    }
+
     /// <summary>
     /// The advice behind <see cref="AsyncAttribute"/>: the call returns a <see cref="Pending{T}"/> at once and the
     /// method's body runs on the background pool (on the calling thread in inline mode).
     /// </summary>
     [Component]
+    [Order(-10000)] // Outermost: scope/transaction advice must open around the body on its execution thread.
     [Lifetime(BeanLifetime.Application)]
     internal sealed class AsyncInterceptor : IMethodInterceptor
     {
@@ -38,10 +55,11 @@ namespace UniSpring.Background
             var plan = m_Plans.GetOrAdd(invocation.TargetMethod, MakePlan);
             var call = (AsyncCall)Activator.CreateInstance(plan.CallType, true);
             var pending = call.Begin(m_Shared, invocation);
-            if (m_Shared.Inline)
-                call.Run(0);
-            else if (!m_Shared.Pool.TryEnqueue(call, plan.Priority))
+            bool inline;
+            if (!m_Shared.Admit(call, (Pending)pending, plan.Priority, out inline))
                 call.Dropped();
+            else if (inline)
+                call.Run(0);
             return pending;
         }
 

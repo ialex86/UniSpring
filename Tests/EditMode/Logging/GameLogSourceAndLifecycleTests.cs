@@ -81,7 +81,7 @@ namespace UniSpring.Logging.Tests
             var settings = new LoggingSettings { RootLevel = GameLogLevel.Info };
             settings.ClassLevels["Vehicle"] = GameLogLevel.Debug;
             settings.ClassLevels["Vehicle.Presentation"] = GameLogLevel.Error;
-            settings.ClassLevels["DashboardRoot"] = GameLogLevel.Debug;
+            settings.ClassLevels["Vehicle.Presentation.DashboardRoot"] = GameLogLevel.Debug;
             var resolver = new LogLevelResolver();
             resolver.SetSettings(settings);
 
@@ -90,7 +90,7 @@ namespace UniSpring.Logging.Tests
             Assert.IsFalse(resolver.IsEnabled("Vehicle.Presentation.DashboardMenu", GameLogLevel.Warn),
                 "deeper scope overrides the module");
             Assert.IsTrue(resolver.IsEnabled("Vehicle.Presentation.DashboardRoot", GameLogLevel.Debug),
-                "file-name keys keep working and beat scopes");
+                "exact source keys beat scopes");
             Assert.IsFalse(resolver.IsEnabled("Inventory.Application.LocalInventoryApi", GameLogLevel.Debug),
                 "unrelated sources use root");
         }

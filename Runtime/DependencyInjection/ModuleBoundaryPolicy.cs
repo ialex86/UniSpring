@@ -71,8 +71,8 @@ namespace UniSpring.DependencyInjection
                 return true;
 
             // Only assemblies that follow the module layout have internals to
-            // protect. Legacy assemblies without a layer suffix are not modules
-            // in this sense, so depending on them is not a boundary breach.
+            // protect. Assemblies without a layer suffix are not modules in
+            // this sense, so depending on them is not a boundary breach.
             if (!IsModuleInternalAssembly(dependencyAssembly, options))
                 return true;
 

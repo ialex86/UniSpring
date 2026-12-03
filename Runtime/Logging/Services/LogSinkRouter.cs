@@ -176,9 +176,6 @@ namespace UniSpring.Logging.Services
             if (snapshot.SourceSinks.TryGetValue(source, out var exact))
                 return exact;
 
-            if (snapshot.SourceSinks.TryGetValue(GameLogSource.ShortName(source), out var byFile))
-                return byFile;
-
             for (var scope = GameLogSource.ParentOf(source); scope != null; scope = GameLogSource.ParentOf(scope))
             {
                 if (snapshot.SourceSinks.TryGetValue(scope, out var byScope))

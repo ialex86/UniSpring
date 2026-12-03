@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using UniSpring.Logging;
+using Unity.Jobs;
 using UnityEngine;
 using UnityEngine.LowLevel;
 
@@ -19,6 +22,97 @@ namespace UniSpring.Background.Internal
 
         private static BackgroundRunner[] s_Runners = new BackgroundRunner[0];
         private static readonly object s_Gate = new object();
+        // Holds only unfinished work and its pool, never the scheduler directly. A user computation can itself
+        // reference the former container; it must remain alive until its native/managed work really finishes.
+        private static readonly Queue<Retirement> s_Retiring = new Queue<Retirement>();
+        private static int s_RetiredCount;
+
+        /// <summary>Cheap gate for the per-frame step: no retired work needs pumping.</summary>
+        internal static bool HasRetired => Volatile.Read(ref s_RetiredCount) != 0;
+
+        private struct Retirement
+        {
+            public Entry Entry;
+            public WorkerPool Pool;
+            public JobHandle Jobs;
+            public bool Once;
+            public Action Cleanup;
+        }
+
+        internal static void RetireLater(Entry entry, WorkerPool pool)
+        {
+            lock (s_Gate)
+            {
+                s_Retiring.Enqueue(new Retirement { Entry = entry, Pool = pool });
+                s_RetiredCount = s_Retiring.Count;
+            }
+        }
+
+        internal static void RetireLater(JobHandle jobs, Action cleanup)
+        {
+            lock (s_Gate)
+            {
+                s_Retiring.Enqueue(new Retirement { Jobs = jobs, Once = true, Cleanup = cleanup });
+                s_RetiredCount = s_Retiring.Count;
+            }
+        }
+
+        /// <summary>Nonblocking completion, even with no running container (also usable by the test harness).</summary>
+        internal static void PumpRetired()
+        {
+            if (!HasRetired)
+                return;
+            Retirement work;
+            lock (s_Gate)
+            {
+                if (s_Retiring.Count == 0)
+                    return;
+                work = s_Retiring.Dequeue();
+                s_RetiredCount = s_Retiring.Count;
+            }
+            try
+            {
+                if (work.Once)
+                {
+                    if (!work.Jobs.IsCompleted)
+                    {
+                        RetireAgain(work);
+                        return;
+                    }
+                    work.Jobs.Complete();
+                }
+                else if (work.Entry.InCallback || !work.Entry.Poll(work.Pool) ||
+                         !work.Entry.CompleteReady(work.Pool))
+                {
+                    RetireAgain(work);
+                    return;
+                }
+            }
+            catch (Exception exception)
+            {
+                RetireAgain(work);
+                GameLog.Error("Background: finishing retired work failed; resources are retained.", exception);
+                return;
+            }
+            if (work.Once)
+            {
+                try { work.Cleanup?.Invoke(); }
+                catch (Exception exception) { GameLog.Error("Background: one-off shutdown cleanup failed.", exception); }
+                return;
+            }
+            work.Entry.InFlight = false;
+            try { work.Entry.Release(); }
+            catch (Exception exception) { GameLog.Error("Background: releasing retired computation failed.", exception); }
+        }
+
+        private static void RetireAgain(Retirement work)
+        {
+            lock (s_Gate)
+            {
+                s_Retiring.Enqueue(work);
+                s_RetiredCount = s_Retiring.Count;
+            }
+        }
 
         /// <summary>The type of the entry.</summary>
         internal static readonly Type Marker = typeof(UniSpringBackground);
@@ -89,6 +183,8 @@ namespace UniSpring.Background.Internal
         private static void Step()
         {
             var runners = s_Runners;
+            if (runners.Length == 0)
+                PumpRetired();
             for (var index = 0; index < runners.Length; index++)
             {
                 try

@@ -105,11 +105,13 @@ namespace UniSpring.Background.Tests
         public NumberOutput LastOutput;
         public readonly List<NumberOutput> Outputs = new List<NumberOutput>();
         public Action OnApply;
+        public Action OnGather;
         public ManualResetEventSlim Gate;
 
         public virtual bool Gather(NumberInput input)
         {
             Gathers++;
+            OnGather?.Invoke();
             if (ThrowInGather)
                 throw new InvalidOperationException("gather");
             if (Skip)

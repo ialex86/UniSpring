@@ -183,14 +183,14 @@ namespace UniSpring.Logging.Tests
         }
 
         [Test]
-        public void File_Name_And_Scope_Keys_Are_Resolved_In_Order()
+        public void Exact_And_Scope_Keys_Are_Resolved_In_Order()
         {
             var a = new SinkA();
             var b = new SinkB();
             var heavy = new HeavySink();
             var settings = new LoggingSettings { SinkSelection = "a" };
             settings.SourceSinkSelections["Module"] = "b";
-            settings.SourceSinkSelections["Special"] = "heavy";
+            settings.SourceSinkSelections["Module.Special"] = "heavy";
             var router = new LogSinkRouter(new ILogSink[] { a, b, heavy });
             router.Reload(settings);
 
@@ -198,7 +198,7 @@ namespace UniSpring.Logging.Tests
             router.Write(Entry("Module.Other"));
             router.Write(Entry("Unrelated"));
 
-            Assert.AreEqual(1, heavy.Entries.Count, "the file-name key wins over the scope");
+            Assert.AreEqual(1, heavy.Entries.Count, "the exact source key wins over the scope");
             Assert.AreEqual(1, b.Entries.Count, "the enclosing scope applies to nested sources");
             Assert.AreEqual(1, a.Entries.Count, "unmatched sources use the global selection");
         }

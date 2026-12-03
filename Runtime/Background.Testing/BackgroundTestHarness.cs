@@ -67,7 +67,13 @@ namespace UniSpring.Background.Testing
         public IDisposable Add(object computation) => m_Scheduler.Add(computation);
 
         /// <summary>One frame.</summary>
-        public void Pump() => m_Scheduler.Step();
+        public void Pump()
+        {
+            if (m_Scheduler.IsStopped)
+                BackgroundLoop.PumpRetired();
+            else
+                m_Scheduler.Step();
+        }
 
         /// <summary><paramref name="frames"/> frames, the clock moved on by <paramref name="secondsEach"/> before each.</summary>
         public void Pump(int frames, double secondsEach = 0.0)
@@ -75,7 +81,7 @@ namespace UniSpring.Background.Testing
             for (var frame = 0; frame < frames; frame++)
             {
                 m_Host.Time += secondsEach;
-                m_Scheduler.Step();
+                Pump();
             }
         }
 
@@ -90,7 +96,7 @@ namespace UniSpring.Background.Testing
             var watch = Stopwatch.StartNew();
             while (true)
             {
-                m_Scheduler.Step();
+                Pump();
                 if (done())
                     return true;
                 if (watch.ElapsedMilliseconds >= timeoutMs)

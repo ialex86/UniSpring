@@ -180,6 +180,26 @@ namespace UniSpring.DependencyInjection.Editor
                     var wanted = type.GetConstructors(flags).SelectMany(constructor => constructor.GetParameters()).Select(parameter => parameter.ParameterType)
                         .Concat(type.GetFields(flags).Where(field => field.IsDefined(typeof(AutowiredAttribute), false)).Select(field => field.FieldType))
                         .Concat(type.GetProperties(flags).Where(property => property.IsDefined(typeof(AutowiredAttribute), false)).Select(property => property.PropertyType));
+                    for (var current = type; current != null && current != typeof(object); current = current.BaseType)
+                    {
+                        foreach (var method in current.GetMethods(flags))
+                        {
+                            if (!method.GetCustomAttributesData().Any(data =>
+                                    data.AttributeType.FullName == "UniSpring.Background.AsyncAttribute"))
+                                continue;
+                            if (method.ContainsGenericParameters)
+                                throw new InvalidOperationException("[Async] " + type.FullName + "." + method.Name +
+                                    " cannot be generic on IL2CPP: use closed, non-generic interface methods.");
+                            var result = method.ReturnType;
+                            if (!result.IsGenericType || result.GetGenericTypeDefinition().FullName != "UniSpring.Background.Pending`1")
+                                throw new InvalidOperationException("[Async] " + type.FullName + "." + method.Name +
+                                    " must return Pending<T>.");
+                            if (!ProxySourceWriter.IsVisible(result, assembly))
+                                throw new InvalidOperationException("[Async] result " + result + " must be visible to " + assembly.GetName().Name);
+                            if (!found.Contains(result))
+                                found.Add(result);
+                        }
+                    }
                     foreach (var candidate in wanted)
                     {
                         if (candidate.IsGenericType && candidate.GetGenericTypeDefinition() == typeof(StrategyRegistry<,>) &&
@@ -188,8 +208,10 @@ namespace UniSpring.DependencyInjection.Editor
                             found.Add(candidate);
                     }
                 }
-                catch (Exception)
+                catch (Exception exception)
                 {
+                    if (exception is InvalidOperationException)
+                        throw;
                     // A type whose members cannot be loaded is no bean either.
                 }
             }

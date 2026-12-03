@@ -42,6 +42,8 @@ namespace UniSpring.Background.Internal
         // The round (main thread).
         public bool InFlight;
         public bool Gone;
+        public bool Released;
+        public bool InCallback;
         public bool Requested;
         public bool DiscardRound;
         public bool StallReported;
@@ -102,8 +104,17 @@ namespace UniSpring.Background.Internal
         /// <summary>The round's work is done (never waits).</summary>
         public abstract bool Poll(WorkerPool pool);
 
+        /// <summary>
+        /// Main thread after Poll: acquire completed work's ownership without waiting. Managed work is published
+        /// by its completion lock; Unity jobs must explicitly Complete their handle before any native access.
+        /// </summary>
+        public virtual bool CompleteReady(WorkerPool pool) => true;
+
         /// <summary>Waits for the round's work; false when the time ran out.</summary>
         public abstract bool Wait(WorkerPool pool, int timeoutMs);
+
+        /// <summary>Removes waiting copies when possible; running work completes cooperatively.</summary>
+        public virtual void CancelWork(WorkerPool pool) { }
 
         /// <summary>What the round's work failed with as a whole (null: it did not); cleared.</summary>
         public abstract Exception TakeFailure();
@@ -114,6 +125,9 @@ namespace UniSpring.Background.Internal
         /// <summary>The computation is removed and no work of it runs: its buffers go, then it is told.</summary>
         public void Release()
         {
+            if (Released)
+                return;
+            Released = true;
             try
             {
                 ReleaseBuffers();
@@ -236,6 +250,12 @@ namespace UniSpring.Background.Internal
         {
             lock (m_Lock)
                 return m_Done;
+        }
+
+        public override void CancelWork(WorkerPool pool)
+        {
+            if (pool.Withdraw(this) > 0)
+                Dropped();
         }
 
         /// <summary>The stopped pool dropped the round before it ran: it is over, and never applied.</summary>
@@ -391,6 +411,8 @@ namespace UniSpring.Background.Internal
 
         public override bool Poll(WorkerPool pool) => m_Job.Poll(pool);
 
+        public override void CancelWork(WorkerPool pool) => m_Job.Cancel(pool);
+
         public override bool Wait(WorkerPool pool, int timeoutMs) => m_Job.Wait(pool, timeoutMs);
 
         /// <summary>An element's failure does not fail the round: it is in the report (and still counted and logged).</summary>
@@ -498,9 +520,23 @@ namespace UniSpring.Background.Internal
         {
             Launch(null);
             m_Handle.Complete();
+            m_Scheduled = false;
         }
 
         public override bool Poll(WorkerPool pool) => !m_Scheduled || m_Handle.IsCompleted;
+
+        public override bool CompleteReady(WorkerPool pool)
+        {
+            if (!m_Scheduled)
+                return true;
+            if (!m_Handle.IsCompleted)
+                return false;
+            // Poll already established completion: do not construct a Stopwatch or reschedule batched jobs
+            // for each frame's finished job. Complete is still required for native safety handles.
+            m_Handle.Complete();
+            m_Scheduled = false;
+            return true;
+        }
 
         /// <summary>
         /// Unity cannot wait for jobs with a limit, so the handle is watched until it is done or the time runs out;

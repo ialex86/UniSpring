@@ -4,6 +4,7 @@
     "references": [
         "UniSpring.DependencyInjection",
         "UniSpring.DependencyInjection.Editor",
+        "UniSpring.Background",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

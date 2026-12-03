@@ -144,7 +144,12 @@ before the computation is released: free them in
 Unity's job workers, not on the package's pool — the two cannot be one pool,
 but `jobWorkers` in the settings sets the size of Unity's from the same place.
 `IBackgroundRegistry.Once(jobs, done)` calls `done` on the main thread when a
-one-off set of jobs is through.
+one-off set of jobs is through. If shutdown starts first, `done` is not called:
+the caller retains responsibility for disposing its native resources. Use
+`IBackgroundRegistry.Once(jobs, done, cleanup)` when native buffers
+must be released after shutdown: `done` runs only on a normal frame, and
+`cleanup` runs after Complete on the main thread if shutdown wins, potentially
+in a later PlayerLoop frame. `cleanup` must not use the stopped container.
 
 ## One-off work: `[Async]`
 
@@ -172,12 +177,36 @@ is called. A failure nobody caught is logged. When the container stops before
 the body ran (or a call comes after it stopped), the result is cancelled:
 `IsCancelled`, with an `OperationCanceledException` as its `Failure` — never
 left waiting, never thrown at the caller.
+Admission and callback delivery close at the beginning of shutdown. Running
+work may finish later, but cancellation is terminal and no `Then` / `Catch`
+registered for a stopped container runs. Registration after shutdown does not
+retain callback delegates. `Discard` suppresses the result separately; an
+`OperationCanceledException` thrown by the body also counts as cancellation.
+If the body returns an unfinished inner pending result, the outer follows it.
+Linking observes a terminal outcome or subscribes atomically. Success, failure
+and cancellation propagate independently of user callbacks; cycles fail with
+`InvalidOperationException`. A discard before the inner result terminates
+cancels its followers; discard after termination suppresses local delivery
+only and does not change the outcome already published to followers. Shutdown
+cancels waiting results and suppresses local delivery without suppressing
+internal completion of other results. A throwing user callback is logged and
+does not prevent the other callbacks from running.
 
 - It is advice, like `[Transactional]`: only calls through the bean's interface
   are intercepted, a call the bean makes to itself is not, and on IL2CPP it
   works through the generated proxies (run **Tools > UniSpring > Generate
   IL2CPP Proxies**). A method that does not return `Pending<T>` is refused when
   the bean is created. `T` is a class.
+- When `[Async]` and `[Transactional]` advise the same method, `[Async]` is
+  outermost: the transaction opens on the thread that runs the body, commits
+  when that body returns, and rolls back on a thrown exception only when
+  `RollbackOnError` is set. A nested transactional call joins the same flow.
+  The returned `Pending<T>` is *not* part of the transaction: a later failure
+  of an inner Pending or a caller's `Discard` cannot undo a body already
+  committed. If cancellation occurs while a body is running, its transaction
+  still finishes after that body returns; only delivery of the result is
+  cancelled. Custom scope interceptors ordered before `[Async]` are rejected
+  at bean creation because their scope would close before the body executes.
 - The arguments are read on the pool thread: do not change them after the call.
 - A call allocates. It is for work done once in a while, never for something
   asked every frame — that is a `[Background]` computation.
@@ -199,12 +228,12 @@ The settings are one object, `BackgroundSettings`, read from
 | `threadPriority` | `BelowNormal` | A `System.Threading.ThreadPriority` name. |
 | `mode` | `background` | `inline`: everything on the main thread, at once. |
 | `jobWorkers` | -1 | Unity's job worker threads; -1: left alone. |
-| `lowEvery` | 8 | The low queue goes first once it has waited this many hand-outs of work. |
-| `normalEvery` | 4 | The normal queue goes first once it has waited this many hand-outs, so `High` never starves it. |
-| `frameBudgetMs` | 0 | Milliseconds a frame for the scheduler's main-thread work: `Gather`, `Apply` (and `Compute` inline) and `[Async]` callbacks; 0: no limit. (`applyBudgetMs`, the 0.5.0 name, is read when this is 0.) |
+| `lowEvery` | 8 | Target interval in hand-outs for the low queue; when both lower queues are overdue, the longer-waiting queue wins, with a reserved turn for high. |
+| `normalEvery` | 4 | Target interval in hand-outs for the normal queue; neither high nor low can indefinitely starve it. |
+| `frameBudgetMs` | 0 | Soft elapsed-time budget in milliseconds for scheduler work on the main thread; 0: no limit. High-priority work, at least one regular work unit and one pending delivery can exceed it. Callbacks and individual work units are not preempted. |
 | `failureReportSeconds` | 10 | A failing computation is reported at most once in this time. |
 | `stallWarnSeconds` | 2 | A round in flight longer than this is warned about once; 0: never. |
-| `shutdownTimeoutSeconds` | 5 | How long rounds, `[Async]` work and Unity jobs are waited for when the container stops. |
+| `shutdownTimeoutSeconds` | 5 | One common deadline for intentional shutdown waits; 0: do not wait. Invalid or negative values also mean 0. Running user code cannot be forcibly interrupted. |
 | `overrides` | none | Per computation name: `every`, `priority`, `enabled`. |
 
 `IBackgroundSettings.Current` returns a copy and `Apply(settings)` puts a new
@@ -217,11 +246,16 @@ removing it.
 **The frame.** The scheduler steps first in the Update phase, before any
 script's `Update`: results are in place before anything reads them, and the
 new rounds run while the main thread does the rest of the frame. With
-`applyBudgetMs` set, applies beyond the budget wait for the next frame in the
-same order — the next step starts at the first computation it put off, so
-none is always last. A `High` computation is never put off: keep `High` for a
-few small ones. `[Async]` callbacks share the budget; at least one is
-delivered every frame. Time is real time: rounds
+`frameBudgetMs` set, work beyond the soft budget waits for later frames.
+The next step resumes at the first deferred computation (or the next one
+if it already made progress). At least one eligible regular work unit is
+allowed to progress even if other work spent the budget. A `High` computation
+is never put off: keep `High` for a few small ones. Retiring and one-off work
+consume elapsed time; with a budget each phase processes at most one item per
+frame, rotating unfinished entries to the back.
+`[Async]` callbacks share the remaining budget; at least one delivery is
+allowed each frame. `FlushJobs` can also overrun the soft limit; it is not
+preempted. Time is real time: rounds
 go on while `Time.timeScale` is 0.
 
 **Inline mode** runs gather, compute and apply in one step on the main thread
@@ -253,7 +287,11 @@ frame loop or the other computations.
 Stopping is cooperative: nothing interrupts a thread. When the container
 stops, every round is cancelled and waited for within
 `shutdownTimeoutSeconds` — Unity jobs too (watched, then completed); what was
-still running is named in a warning and not released.
+still running is named in a warning and not released at shutdown. Finite late
+work is polled and released from the PlayerLoop on a later main-thread frame,
+even without a live container. A truly stuck job retains the resources needed
+to complete safely. The timeout limits infrastructure waits, not arbitrary
+user callbacks, GC or OS scheduling.
 
 ## Statistics
 
@@ -300,6 +338,11 @@ under test where it asks for those interfaces.
 - The scheduler lives on the container's thread. `IsCancelled`,
   `IBackgroundParallel.For` and the members of `Pending<T>` are the calls that
   are safe elsewhere.
+- Main-thread registry/settings calls are not concurrently safe with Stop;
+  they belong on the container's owning thread. Async admission, Pending
+  completion/cancellation/registration and worker cancellation use synchronized
+  state. A stopped container does not invoke new user callbacks. Neither
+  cancellation nor a shutdown timeout interrupts already-running user code.
 - In the editor outside Play mode nothing steps the scheduler; tests use the
   harness.
 - IL2CPP: the buffers are made by reflection — the generated `link.xml` keeps

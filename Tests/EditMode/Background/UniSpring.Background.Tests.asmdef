@@ -7,6 +7,7 @@
         "UniSpring.DependencyInjection",
         "UniSpring.Logging",
         "UniSpring.Data",
+        "UniSpring.Transactions",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],

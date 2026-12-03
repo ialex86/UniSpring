@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UniSpring.Background.Internal;
 using UniSpring.Logging;
 
@@ -44,6 +45,8 @@ namespace UniSpring.Background
 
         /// <summary>Main thread: calls what waits for this result.</summary>
         internal abstract void Deliver();
+
+        internal abstract void CancelForStop();
     }
 
     /// <summary>
@@ -64,8 +67,14 @@ namespace UniSpring.Background
         private Exception m_Failure;
         private Action<T> m_Then;
         private Action<Exception> m_Catch;
+        private List<Action<T>> m_ThenMore;
+        private List<Action<Exception>> m_CatchMore;
+        // Only edge insertion needs the graph gate. State transitions hold one result lock at a time.
+        private static readonly object s_FollowGate = new object();
+        private List<Pending<T>> m_Followers;
         private bool m_Observed;
         private bool m_Delivered;
+        private Pending<T> m_Following;
 
         internal Pending(BackgroundShared shared)
         {
@@ -92,8 +101,8 @@ namespace UniSpring.Background
         }
 
         /// <summary>
-        /// The work never ran: the pool stopped first (the container is stopping). <see cref="Failure"/> is then an
-        /// <see cref="OperationCanceledException"/>. Not the same as <see cref="Discard"/>, which the caller asks for.
+        /// The container stopped before delivery, or the body threw an <see cref="OperationCanceledException"/>.
+        /// <see cref="Failure"/> is the cancellation exception. Not the same as the caller's <see cref="Discard"/>.
         /// </summary>
         public bool IsCancelled
         {
@@ -134,8 +143,16 @@ namespace UniSpring.Background
                 throw new ArgumentNullException(nameof(then));
             lock (m_Lock)
             {
-                if (m_State != Dropped)
-                    m_Then += then;
+                if (m_State != Dropped && (m_Shared == null || !m_Shared.IsStopping))
+                {
+                    if (m_Then == null)
+                        m_Then = then;
+                    else
+                    {
+                        if (m_ThenMore == null) m_ThenMore = new List<Action<T>>();
+                        m_ThenMore.Add(then);
+                    }
+                }
             }
 
             Queue();
@@ -149,8 +166,16 @@ namespace UniSpring.Background
                 throw new ArgumentNullException(nameof(failed));
             lock (m_Lock)
             {
-                if (m_State != Dropped)
-                    m_Catch += failed;
+                if (m_State != Dropped && (m_Shared == null || !m_Shared.IsStopping))
+                {
+                    if (m_Catch == null)
+                        m_Catch = failed;
+                    else
+                    {
+                        if (m_CatchMore == null) m_CatchMore = new List<Action<Exception>>();
+                        m_CatchMore.Add(failed);
+                    }
+                }
             }
 
             Queue();
@@ -163,13 +188,27 @@ namespace UniSpring.Background
         /// </summary>
         public void Discard()
         {
+            Pending<T> inner;
+            List<Pending<T>> followers;
             lock (m_Lock)
             {
+                if (m_State == Dropped || m_State == Broken && m_Failure is OperationCanceledException)
+                    return;
                 m_State = Dropped;
                 m_Value = null;
-                m_Then = null;
-                m_Catch = null;
+                m_Failure = null;
+                ClearCallbacks();
+                inner = m_Following;
+                m_Following = null;
+                followers = m_Followers;
+                m_Followers = null;
             }
+            inner?.Detach(this);
+            if (m_Shared != null)
+                m_Shared.Finished(this);
+            if (followers != null)
+                PublishFollowers(followers, null, new OperationCanceledException(
+                    "UniSpring Background: the inner result was discarded."), false);
         }
 
         /// <summary>A pool thread, before the body: false when the result was discarded meanwhile.</summary>
@@ -179,30 +218,109 @@ namespace UniSpring.Background
                 return m_State == Waiting;
         }
 
-        internal void Complete(T value)
-        {
-            lock (m_Lock)
-            {
-                if (m_State != Waiting)
-                    return;
-                m_Value = value;
-                m_State = Done;
-            }
+        internal void Complete(T value) => Finish(value, null);
 
-            Queue();
+        internal void Fail(Exception failure) => Finish(null, failure ?? new InvalidOperationException(
+            "UniSpring Background: a failed result must have an exception."));
+
+        private void Finish(T value, Exception failure)
+        {
+            List<Pending<T>> followers;
+            if (!TryFinish(value, failure, out followers))
+                return;
+            if (followers == null)
+                Queue();
+            else
+                PublishFollowers(followers, value, failure, true);
         }
 
-        internal void Fail(Exception failure)
+        // Capture the outcome and all dependants in the same critical section. Detach only after
+        // releasing this lock, so terminal transitions never acquire two Pending locks at once.
+        private bool TryFinish(T value, Exception failure, out List<Pending<T>> followers)
         {
+            Pending<T> inner;
             lock (m_Lock)
             {
+                followers = null;
                 if (m_State != Waiting)
-                    return;
+                    return false;
+                m_Value = value;
                 m_Failure = failure;
-                m_State = Broken;
+                m_State = failure == null ? Done : Broken;
+                inner = m_Following;
+                m_Following = null;
+                followers = m_Followers;
+                m_Followers = null;
+                if (failure != null && followers != null && followers.Count != 0)
+                    m_Observed = true;
             }
+            inner?.Detach(this);
+            return true;
+        }
 
-            Queue();
+        // First publish terminal states to the entire graph, then schedule user delivery. Reuse the
+        // detached follower list as a work queue: deep chains do not recurse or allocate per link.
+        private void PublishFollowers(List<Pending<T>> followers, T value, Exception failure, bool deliverSelf)
+        {
+            for (var index = 0; index < followers.Count; index++)
+            {
+                List<Pending<T>> next;
+                if (!followers[index].TryFinish(value, failure, out next))
+                {
+                    followers[index] = null;
+                    continue;
+                }
+                if (next != null)
+                    followers.AddRange(next);
+            }
+            if (deliverSelf)
+                QueueAfterFollow();
+            foreach (var follower in followers)
+                follower?.QueueAfterFollow();
+        }
+
+        private void QueueAfterFollow()
+        {
+            try { Queue(); }
+            catch (Exception exception)
+            {
+                GameLog.Error("Background: delivering a followed result failed.", exception);
+            }
+        }
+
+        // Called with m_Lock held.
+        private void ClearCallbacks()
+        {
+            m_Then = null;
+            m_Catch = null;
+            m_ThenMore = null;
+            m_CatchMore = null;
+        }
+
+        internal override void CancelForStop()
+        {
+            Pending<T> inner;
+            List<Pending<T>> followers;
+            Exception failure;
+            lock (m_Lock)
+            {
+                if (m_State == Waiting)
+                {
+                    m_State = Broken;
+                    m_Failure = new OperationCanceledException("UniSpring Background: the container stopped.");
+                }
+                ClearCallbacks();
+                if (m_State != Done)
+                    m_Value = null;
+                inner = m_Following;
+                m_Following = null;
+                followers = m_Followers;
+                m_Followers = null;
+                failure = m_Failure;
+            }
+            inner?.Detach(this);
+            if (followers != null)
+                PublishFollowers(followers, null, failure, false);
         }
 
         /// <summary>The work will never run: ends as a failure with an <see cref="OperationCanceledException"/>.</summary>
@@ -224,8 +342,55 @@ namespace UniSpring.Background
                 return;
             }
 
-            Fail(inner.Failure ?? new InvalidOperationException(
-                "An [Async] method must return a result that is there (Pending.Of or Pending.Failed)."));
+            // The fast path above can return an already published success. Otherwise read the
+            // entire terminal state or install an internal edge atomically, not through Then/Catch.
+            T resolved = null;
+            Exception failure = null;
+            lock (s_FollowGate)
+            {
+                // All new edges use this gate. Concurrent completions only remove edges.
+                var cursor = inner;
+                while (cursor != null)
+                {
+                    if (ReferenceEquals(cursor, this))
+                    {
+                        failure = new InvalidOperationException("UniSpring Background: cyclic Pending dependency.");
+                        break;
+                    }
+                    lock (cursor.m_Lock)
+                        cursor = cursor.m_Following;
+                }
+                if (failure == null)
+                {
+                    lock (m_Lock)
+                    {
+                        if (m_State != Waiting || m_Following != null)
+                            return;
+                        lock (inner.m_Lock)
+                        {
+                            if (inner.m_State == Waiting)
+                            {
+                                if (inner.m_Followers == null)
+                                    inner.m_Followers = new List<Pending<T>>();
+                                inner.m_Followers.Add(this);
+                                m_Following = inner;
+                                return;
+                            }
+                            if (inner.m_State == Done)
+                                resolved = inner.m_Value;
+                            else if (inner.m_State == Dropped)
+                                failure = new OperationCanceledException("UniSpring Background: the inner result was discarded.");
+                            else
+                            {
+                                failure = inner.m_Failure ?? new InvalidOperationException(
+                                    "UniSpring Background: the inner result failed without an exception.");
+                                inner.m_Observed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            Finish(resolved, failure);
         }
 
         /// <summary>There is something to call: by the scheduler's next step, or here when no scheduler knows this result.</summary>
@@ -238,15 +403,37 @@ namespace UniSpring.Background
             }
 
             if (m_Shared != null)
-                m_Shared.Deliver(this);
+            {
+                if (!m_Shared.Deliver(this))
+                    CancelForStop();
+            }
             else
                 Deliver();
         }
 
+        private void Detach(Pending<T> follower)
+        {
+            lock (m_Lock)
+            {
+                if (m_Followers == null)
+                    return;
+                m_Followers.Remove(follower);
+                if (m_Followers.Count == 0)
+                    m_Followers = null;
+            }
+        }
+
         internal override void Deliver()
         {
+            if (m_Shared != null && m_Shared.IsStopping)
+            {
+                CancelForStop();
+                return;
+            }
             Action<T> then;
             Action<Exception> failed;
+            List<Action<T>> thenMore;
+            List<Action<Exception>> catchMore;
             T value;
             Exception failure;
             lock (m_Lock)
@@ -255,22 +442,46 @@ namespace UniSpring.Background
                     return;
                 then = m_State == Done ? m_Then : null;
                 failed = m_State == Broken ? m_Catch : null;
+                thenMore = m_State == Done ? m_ThenMore : null;
+                catchMore = m_State == Broken ? m_CatchMore : null;
                 value = m_Value;
                 failure = m_Failure;
                 m_Then = null;
                 m_Catch = null;
-                var unheard = m_Shared != null && m_State == Broken && failed == null && !m_Observed && !m_Delivered &&
+                m_ThenMore = null;
+                m_CatchMore = null;
+                var hasCatch = failed != null || catchMore != null && catchMore.Count > 0;
+                var unheard = m_Shared != null && m_State == Broken && !hasCatch && !m_Observed && !m_Delivered &&
                               !(m_Failure is OperationCanceledException);
                 m_Delivered = true;
-                m_Observed |= failed != null;
+                m_Observed |= hasCatch;
                 if (unheard)
                     failed = Unheard;
             }
 
-            if (then != null)
-                then(value);
-            if (failed != null)
-                failed(failure);
+            if (m_Shared != null)
+                m_Shared.Finished(this);
+
+            if (then != null && (m_Shared == null || !m_Shared.IsStopping)) InvokeCallback(then, value);
+            if (thenMore != null)
+                foreach (var callback in thenMore)
+                {
+                    if (m_Shared != null && m_Shared.IsStopping) break;
+                    InvokeCallback(callback, value);
+                }
+            if (failed != null && (m_Shared == null || !m_Shared.IsStopping)) InvokeCallback(failed, failure);
+            if (catchMore != null)
+                foreach (var callback in catchMore)
+                {
+                    if (m_Shared != null && m_Shared.IsStopping) break;
+                    InvokeCallback(callback, failure);
+                }
+        }
+
+        private static void InvokeCallback<TArgument>(Action<TArgument> callback, TArgument argument)
+        {
+            try { callback(argument); }
+            catch (Exception exception) { GameLog.Error("Background: an [Async] callback failed.", exception); }
         }
 
         private static void Unheard(Exception failure)

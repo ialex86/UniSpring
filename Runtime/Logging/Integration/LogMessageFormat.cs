@@ -5,9 +5,7 @@ namespace UniSpring.Logging.Integration
 {
     /// <summary>
     /// One formatting rule for the Unity sink and the startup fallback:
-    /// <c>[LEVEL][ShortName] message</c>. A legacy hand-written prefix that only
-    /// repeats the source (<c>[Inventory] ...</c> in an Inventory file)
-    /// is dropped so it is not printed twice.
+    /// <c>[LEVEL][ShortName] message</c>. The caller owns the message body.
     /// </summary>
     internal static class LogMessageFormat
     {
@@ -23,35 +21,7 @@ namespace UniSpring.Logging.Integration
                 return exception.GetType().Name + ": " + exception.Message;
             if (rawMessage == null)
                 return "<null>";
-            return StripRepeatedSource(source, rawMessage.ToString());
-        }
-
-        private static string StripRepeatedSource(string source, string message)
-        {
-            if (string.IsNullOrEmpty(message) || string.IsNullOrEmpty(source) || message[0] != '[')
-                return message;
-
-            var closingBracket = message.IndexOf(']');
-            if (closingBracket <= 1)
-                return message;
-
-            var legacy = message.Substring(1, closingBracket - 1);
-            if (!RepeatsSource(legacy, source))
-                return message;
-
-            return message.Substring(closingBracket + 1).TrimStart();
-        }
-
-        private static bool RepeatsSource(string legacy, string source)
-        {
-            var shortName = GameLogSource.ShortName(source);
-            var module = GameLogSource.Module(source);
-            return legacy.Equals(source, StringComparison.OrdinalIgnoreCase) ||
-                   legacy.Equals(shortName, StringComparison.OrdinalIgnoreCase) ||
-                   legacy.StartsWith(shortName + "/", StringComparison.OrdinalIgnoreCase) ||
-                   legacy.Equals(module, StringComparison.OrdinalIgnoreCase) ||
-                   legacy.StartsWith(module + ".", StringComparison.OrdinalIgnoreCase) ||
-                   legacy.StartsWith(module + "/", StringComparison.OrdinalIgnoreCase);
+            return rawMessage.ToString();
         }
     }
 

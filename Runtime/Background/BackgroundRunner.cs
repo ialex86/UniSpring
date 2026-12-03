@@ -65,7 +65,7 @@ namespace UniSpring.Background
 
         public IDisposable Add(object computation) => m_Scheduler.Add(computation);
 
-        public void Once(JobHandle jobs, Action done) => m_Scheduler.Once(jobs, done);
+        public void Once(JobHandle jobs, Action done, Action cleanup) => m_Scheduler.Once(jobs, done, cleanup);
 
         public void Discard(object computation) => m_Scheduler.Discard(computation);
 

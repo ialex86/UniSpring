@@ -110,6 +110,8 @@ namespace UniSpring.Background.Internal
         private int m_NormalEvery = 4;
         private int m_SinceLow;
         private int m_SinceNormal;
+        private int m_SinceHigh;
+        private bool m_LastLow;
         private ThreadPriority m_Priority = ThreadPriority.BelowNormal;
         private bool m_Stopped;
         private long m_BusyTicks;
@@ -249,9 +251,29 @@ namespace UniSpring.Background.Internal
         public bool Stop(int timeoutMs)
         {
             var watch = Stopwatch.StartNew();
+            Close();
+            lock (m_Gate)
+            {
+                while (m_Threads > 0)
+                {
+                    var left = timeoutMs - (int)Math.Min(int.MaxValue, watch.ElapsedMilliseconds);
+                    if (left <= 0)
+                        return false;
+                    Monitor.Wait(m_Gate, left);
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>Closes admission and drops queued copies before waiting for running work.</summary>
+        public void Close()
+        {
             var dropped = new List<IPoolWork>();
             lock (m_Gate)
             {
+                if (m_Stopped)
+                    return;
                 m_Stopped = true;
                 for (var index = 0; index < m_Queues.Length; index++)
                     m_Queues[index].Drain(dropped);
@@ -271,18 +293,6 @@ namespace UniSpring.Background.Internal
                 }
             }
 
-            lock (m_Gate)
-            {
-                while (m_Threads > 0)
-                {
-                    var left = timeoutMs - (int)watch.ElapsedMilliseconds;
-                    if (left <= 0)
-                        return false;
-                    Monitor.Wait(m_Gate, left);
-                }
-            }
-
-            return true;
         }
 
         private bool HasWork() => m_Queues[0].Count + m_Queues[1].Count + m_Queues[2].Count > 0;
@@ -313,11 +323,43 @@ namespace UniSpring.Background.Internal
         /// </summary>
         private IPoolWork Take()
         {
-            m_SinceLow++;
-            m_SinceNormal++;
-            if (m_SinceLow >= m_LowEvery && m_Queues[(int)BackgroundPriority.Low].Count > 0)
+            var highWaiting = m_Queues[(int)BackgroundPriority.High].Count > 0;
+            var normalWaiting = m_Queues[(int)BackgroundPriority.Normal].Count > 0;
+            var lowWaiting = m_Queues[(int)BackgroundPriority.Low].Count > 0;
+            // The common case has one active priority. No other queue accrues waiting turns, so avoid
+            // fairness bookkeeping under the contended gate for every short managed round.
+            if (normalWaiting && !highWaiting && !lowWaiting)
+            {
+                m_SinceHigh = m_SinceLow = m_SinceNormal = 0;
+                m_LastLow = false;
+                return m_Queues[(int)BackgroundPriority.Normal].Dequeue();
+            }
+            if (highWaiting && !normalWaiting && !lowWaiting)
+            {
+                m_SinceHigh = m_SinceLow = m_SinceNormal = 0;
+                return m_Queues[(int)BackgroundPriority.High].Dequeue();
+            }
+            if (lowWaiting && !highWaiting && !normalWaiting)
+            {
+                m_SinceHigh = m_SinceLow = m_SinceNormal = 0;
+                m_LastLow = true;
+                return m_Queues[(int)BackgroundPriority.Low].Dequeue();
+            }
+            m_SinceHigh = Age(m_SinceHigh, highWaiting);
+            m_SinceNormal = Age(m_SinceNormal, normalWaiting);
+            m_SinceLow = Age(m_SinceLow, lowWaiting);
+
+            // Even with lowEvery == normalEvery == 2, reserve a turn for High.
+            if (highWaiting && m_SinceHigh >= 3)
+                return From(BackgroundPriority.High);
+
+            var lowDue = lowWaiting && m_SinceLow >= m_LowEvery;
+            var normalDue = normalWaiting && m_SinceNormal >= m_NormalEvery;
+            // If both are due, prefer the one that has actually waited longer.
+            if (lowDue && (!normalDue || m_SinceLow > m_SinceNormal ||
+                           m_SinceLow == m_SinceNormal && !m_LastLow))
                 return From(BackgroundPriority.Low);
-            if (m_SinceNormal >= m_NormalEvery && m_Queues[(int)BackgroundPriority.Normal].Count > 0)
+            if (normalDue)
                 return From(BackgroundPriority.Normal);
             for (var index = 0; index < m_Queues.Length; index++)
             {
@@ -328,13 +370,25 @@ namespace UniSpring.Background.Internal
             return null;
         }
 
+        // Empty queues do not accumulate debt; saturated counters cannot wrap on a long-running server.
+        private static int Age(int age, bool waiting)
+            => !waiting ? 0 : age == int.MaxValue ? age : age + 1;
+
         /// <summary>Under the gate: the next work of that queue; a queue that is served starts counting again.</summary>
         private IPoolWork From(BackgroundPriority priority)
         {
+            if (priority == BackgroundPriority.High)
+                m_SinceHigh = 0;
             if (priority == BackgroundPriority.Low)
+            {
                 m_SinceLow = 0;
+                m_LastLow = true;
+            }
             if (priority == BackgroundPriority.Normal)
+            {
                 m_SinceNormal = 0;
+                m_LastLow = false;
+            }
             return m_Queues[(int)priority].Dequeue();
         }
 
@@ -355,6 +409,8 @@ namespace UniSpring.Background.Internal
                         {
                             m_Alive[slot] = false;
                             m_Threads--;
+                            if (!m_Stopped && HasWork())
+                                EnsureThreads();
                             Monitor.PulseAll(m_Gate);
                             return;
                         }
@@ -405,6 +461,7 @@ namespace UniSpring.Background.Internal
         private int m_Left;
         private int m_Outstanding;
         private WorkerPool m_Pool;
+        private volatile bool m_Cancelled;
 
         public int Chunks => m_Chunks;
 
@@ -413,6 +470,7 @@ namespace UniSpring.Background.Internal
 
         public void Arm(int count, int chunk)
         {
+            m_Cancelled = false;
             m_Count = Math.Max(0, count);
             m_Chunk = Math.Max(1, chunk);
             m_Chunks = (m_Count + m_Chunk - 1) / m_Chunk;
@@ -428,6 +486,18 @@ namespace UniSpring.Background.Internal
             lock (m_Lock)
                 m_Outstanding += copies;
             pool.Enqueue(this, priority, copies);
+        }
+
+        /// <summary>Drop queued copies; running copies still own their worker contexts until they exit.</summary>
+        public void Cancel(WorkerPool pool)
+        {
+            m_Cancelled = true;
+            var removed = pool.Withdraw(this);
+            lock (m_Lock)
+            {
+                m_Outstanding -= removed;
+                Monitor.PulseAll(m_Lock);
+            }
         }
 
         public void Run(int worker)
@@ -461,6 +531,8 @@ namespace UniSpring.Background.Internal
         {
             while (true)
             {
+                if (m_Cancelled)
+                    return;
                 var chunk = Interlocked.Increment(ref m_Next) - 1;
                 if (chunk >= m_Chunks)
                     return;
@@ -485,7 +557,7 @@ namespace UniSpring.Background.Internal
         /// <summary>Done, without waiting: every chunk worked off and no copy left running.</summary>
         public bool Poll(WorkerPool pool)
         {
-            if (Volatile.Read(ref m_Left) > 0)
+            if (!m_Cancelled && Volatile.Read(ref m_Left) > 0)
                 return false;
             var removed = pool.Withdraw(this);
             lock (m_Lock)
@@ -502,7 +574,7 @@ namespace UniSpring.Background.Internal
             var watch = Stopwatch.StartNew();
             lock (m_Lock)
             {
-                while (Volatile.Read(ref m_Left) > 0)
+                while (!m_Cancelled && Volatile.Read(ref m_Left) > 0)
                 {
                     if (!WaitOn(watch, timeoutMs))
                         return false;

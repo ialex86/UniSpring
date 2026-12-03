@@ -46,20 +46,23 @@ namespace UniSpring.Background.Internal
         private readonly List<Entry> m_Stepping = new List<Entry>();
 
         /// <summary>Removed while their round ran: released once that work has ended.</summary>
-        private readonly List<Entry> m_Retiring = new List<Entry>();
+        private readonly Queue<Entry> m_Retiring = new Queue<Entry>();
         private readonly ConditionalWeakTable<object, Entry> m_ByTarget = new ConditionalWeakTable<object, Entry>();
-        private readonly List<OnceJob> m_Once = new List<OnceJob>();
+        private readonly Queue<OnceJob> m_Once = new Queue<OnceJob>();
         private readonly ForJob[] m_ForJobs;
         private readonly int m_MainThread;
         private BackgroundSettings m_Settings;
+        private long m_BudgetTicks;
         private bool m_Inline;
         private bool m_Stopped;
+        private bool m_InStep;
         private long m_Frame;
         private long m_StatBusyTicks;
         private long m_StatAt;
 
         /// <summary>With a frame budget: the computation the next step starts at (the first one put off last time).</summary>
         private int m_Cursor;
+        private Entry m_Next;
 
         /// <summary>Tests: a round is applied this many steps after its start at the earliest.</summary>
         internal int Delay;
@@ -71,6 +74,7 @@ namespace UniSpring.Background.Internal
         {
             public JobHandle Jobs;
             public Action Done;
+            public Action Cleanup;
         }
 
         public BackgroundScheduler(BackgroundShared shared, BackgroundSettings settings, IBackgroundHost host)
@@ -89,6 +93,7 @@ namespace UniSpring.Background.Internal
         internal WorkerPool Pool => m_Pool;
 
         internal bool IsInline => m_Inline;
+        internal bool IsStopped => m_Stopped;
 
         // ------------------------------------------------------------------ registry
 
@@ -114,12 +119,15 @@ namespace UniSpring.Background.Internal
                 throw new ArgumentNullException(nameof(computation));
             if (m_Stopped)
                 throw new InvalidOperationException("UniSpring Background: the scheduler is stopped.");
+            if (m_Shared.IsStopping)
+                throw new InvalidOperationException("UniSpring Background: the container is stopping.");
             Entry known;
             if (m_ByTarget.TryGetValue(computation, out known))
             {
                 if (!known.Gone)
                     throw new InvalidOperationException("UniSpring Background: " + known.Name + " is added already.");
-                m_ByTarget.Remove(computation);
+                throw new InvalidOperationException("UniSpring Background: " + known.Name +
+                    " is still retiring; wait for OnReleased before adding the same object again.");
             }
 
             var entry = EntryFactory.Create(computation, m_Pool.Capacity);
@@ -131,12 +139,14 @@ namespace UniSpring.Background.Internal
             return entry;
         }
 
-        public void Once(JobHandle jobs, Action done)
+        public void Once(JobHandle jobs, Action done, Action cleanup)
         {
             AssertMainThread();
             if (done == null)
                 throw new ArgumentNullException(nameof(done));
-            m_Once.Add(new OnceJob { Jobs = jobs, Done = done });
+            if (m_Stopped || m_Shared.IsStopping)
+                throw new InvalidOperationException("UniSpring Background: the scheduler is stopping.");
+            m_Once.Enqueue(new OnceJob { Jobs = jobs, Done = done, Cleanup = cleanup });
             m_Host.FlushJobs();
         }
 
@@ -186,48 +196,91 @@ namespace UniSpring.Background.Internal
         public void Step()
         {
             AssertMainThread();
-            if (m_Stopped)
+            if (m_Stopped || m_InStep)
                 return;
+            m_InStep = true;
+            try { StepCore(); }
+            finally
+            {
+                m_Stepping.Clear();
+                if (m_Stopped)
+                    m_Next = null;
+                m_InStep = false;
+            }
+        }
+
+        private void StepCore()
+        {
+            // An idle scheduler must not read the clock, build a stepping list or touch the delivery queue.
+            if (m_Entries.Count == 0 && m_Once.Count == 0 && m_Retiring.Count == 0 &&
+                !m_Shared.HasDelivery && !BackgroundLoop.HasRetired)
+            {
+                m_Frame++;
+                ReportPoolFault();
+                return;
+            }
+            var budget = m_BudgetTicks;
+            var frameStarted = budget > 0 ? Stopwatch.GetTimestamp() : 0L;
             m_Frame++;
             var now = m_Host.Now;
+            if (BackgroundLoop.HasRetired)
+                BackgroundLoop.PumpRetired();
             ReportPoolFault();
             StepRetiring(now);
+            if (m_Stopped)
+                return;
 
-            var budget = BudgetTicks();
-            var spent = 0L;
+            var spent = budget > 0 ? Stopwatch.GetTimestamp() - frameStarted : 0L;
+            var regularRan = false;
             var jobs = false;
             m_Stepping.Clear();
             m_Stepping.AddRange(m_Entries);
             var count = m_Stepping.Count;
             // With a budget the step starts where the last one had to stop, so no computation is always last.
-            var start = budget > 0 && count > 0 ? m_Cursor % count : 0;
+            var remembered = budget > 0 && m_Next != null ? m_Stepping.IndexOf(m_Next) : -1;
+            var start = budget > 0 && count > 0 ? remembered >= 0 ? remembered : m_Cursor % count : 0;
             var putOff = -1;
-            for (var offset = 0; offset < count; offset++)
+            for (var offset = 0; offset < count && !m_Stopped; offset++)
             {
                 var index = (start + offset) % count;
-                if (!Step(m_Stepping[index], now, budget, ref spent, ref jobs) && putOff < 0)
-                    putOff = index;
+                if (budget > 0)
+                    spent = Stopwatch.GetTimestamp() - frameStarted;
+                bool progressed;
+                if (!Step(m_Stepping[index], now, budget, ref spent, ref jobs, ref regularRan, out progressed) && putOff < 0)
+                    putOff = progressed ? (index + 1) % count : index;
             }
 
             m_Cursor = putOff >= 0 ? putOff : 0;
+            m_Next = !m_Stopped && putOff >= 0 ? m_Stepping[putOff] : null;
             m_Stepping.Clear();
 
-            StepOnce();
-            m_Shared.Deliver(budget > 0 ? Math.Max(0L, budget - spent) : -1L);
             if (jobs)
                 m_Host.FlushJobs();
+            if (m_Stopped)
+                return;
+            StepOnce();
+            if (budget > 0)
+                spent = Stopwatch.GetTimestamp() - frameStarted;
+            m_Shared.Deliver(budget > 0 ? Math.Max(0L, budget - spent) : -1L);
         }
 
         /// <summary>The frame budget in stopwatch ticks; 0: none.</summary>
         private long BudgetTicks()
         {
-            var ms = m_Settings.frameBudgetMs > 0f ? m_Settings.frameBudgetMs : m_Settings.applyBudgetMs;
-            return ms > 0f ? (long)(ms * Stopwatch.Frequency / 1000.0) : 0L;
+            var ms = m_Settings.frameBudgetMs;
+            // NaN and every non-positive value mean no budget; test that first, the common case.
+            if (!(ms > 0f))
+                return 0L;
+            if (float.IsInfinity(ms))
+                return long.MaxValue;
+            var ticks = ms * (double)Stopwatch.Frequency / 1000.0;
+            return ticks >= long.MaxValue ? long.MaxValue : (long)Math.Max(1.0, ticks);
         }
-
         /// <summary>One computation's part of the frame; false when the frame budget put something of it off.</summary>
-        private bool Step(Entry entry, double now, long budget, ref long spent, ref bool jobs)
+        private bool Step(Entry entry, double now, long budget, ref long spent, ref bool jobs,
+            ref bool regularRan, out bool progressed)
         {
+            progressed = false;
             if (entry.Gone)
                 return true;
             if (!m_Host.IsAlive(entry.Target))
@@ -247,36 +300,41 @@ namespace UniSpring.Background.Internal
                         return true;
                     }
 
-                    if (OverBudget(entry, budget, spent))
+                    if (OverBudget(entry, budget, spent, regularRan))
                     {
                         entry.Stat.Deferred++;
                         return false;
                     }
 
+                    MarkProgress(entry, ref regularRan, ref progressed);
                     Finish(entry, now, ref spent);
-                    if (entry.Gone)
+                    // Apply may have stopped the container reentrantly: do not gather the next round then.
+                    if (entry.Gone || m_Stopped)
                         return true;
                 }
 
                 if (!MayStart(entry, now))
                     return true;
-                if (OverBudget(entry, budget, spent))
+                if (OverBudget(entry, budget, spent, regularRan))
                 {
                     entry.Stat.Deferred++;
                     return false;
                 }
 
-                var started = Stopwatch.GetTimestamp();
+                MarkProgress(entry, ref regularRan, ref progressed);
+                var started = budget > 0 ? Stopwatch.GetTimestamp() : 0L;
                 var sent = Start(entry, now, ref jobs);
-                spent += Stopwatch.GetTimestamp() - started;
-                if (!sent || !m_Inline || !Ready(entry))
+                if (budget > 0)
+                    spent += Stopwatch.GetTimestamp() - started;
+                if (!sent || entry.Gone || m_Stopped || !m_Inline || !Ready(entry))
                     return true;
-                if (OverBudget(entry, budget, spent))
+                if (OverBudget(entry, budget, spent, regularRan))
                 {
                     entry.Stat.Deferred++;
                     return false;
                 }
 
+                MarkProgress(entry, ref regularRan, ref progressed);
                 Finish(entry, now, ref spent);
             }
             catch (Exception exception)
@@ -290,9 +348,16 @@ namespace UniSpring.Background.Internal
         private bool Ready(Entry entry)
             => !Hold && entry.FramesInFlight >= Delay && entry.Poll(m_Pool);
 
-        /// <summary>The frame's budget is spent; a high-priority computation is never put off.</summary>
-        private static bool OverBudget(Entry entry, long budget, long spent)
-            => budget > 0 && entry.Priority != BackgroundPriority.High && spent >= budget;
+        /// <summary>Soft budget: High and at least one regular work unit always make progress.</summary>
+        private static bool OverBudget(Entry entry, long budget, long spent, bool regularRan)
+            => budget > 0 && entry.Priority != BackgroundPriority.High && regularRan && spent >= budget;
+
+        private static void MarkProgress(Entry entry, ref bool regularRan, ref bool progressed)
+        {
+            progressed = true;
+            if (entry.Priority != BackgroundPriority.High)
+                regularRan = true;
+        }
 
         /// <summary>
         /// A round may start: the pace is counted from the start of the last round and read now, so a setting
@@ -310,23 +375,35 @@ namespace UniSpring.Background.Internal
             var started = Stopwatch.GetTimestamp();
             bool gathered;
             entry.GatherMarker.Begin();
+            // A reentrant stop must not release buffers still used by this callback.
+            entry.InCallback = true;
             try
             {
                 gathered = entry.Gather();
             }
             finally
             {
+                entry.InCallback = false;
                 entry.GatherMarker.End();
             }
 
             Smooth(ref entry.Stat.LastGatherMs, ref entry.Stat.GatherMs, Ms(Stopwatch.GetTimestamp() - started));
-            if (!gathered)
+            if (!gathered || entry.Gone || m_Stopped)
                 return false;
 
-            if (m_Inline)
-                entry.RunInline();
-            else
-                entry.Launch(m_Pool);
+            // Inline compute and a Unity job's Schedule run user code on the main thread too.
+            entry.InCallback = true;
+            try
+            {
+                if (m_Inline)
+                    entry.RunInline();
+                else
+                    entry.Launch(m_Pool);
+            }
+            finally
+            {
+                entry.InCallback = false;
+            }
             jobs |= entry.UsesJobs;
             entry.InFlight = true;
             entry.Requested = false;
@@ -342,6 +419,9 @@ namespace UniSpring.Background.Internal
         /// <summary>The round in flight is done: applied, unless it was discarded or its work failed.</summary>
         private void Finish(Entry entry, double now, ref long spentTicks)
         {
+            // Poll only observes completion. Jobs must Complete on the main thread before Apply/reuse.
+            if (!entry.CompleteReady(m_Pool))
+                return;
             entry.InFlight = false;
             Smooth(ref entry.Stat.LastComputeMs, ref entry.Stat.ComputeMs, Ms(entry.ComputeTicks));
             var failure = entry.TakeFailure();
@@ -361,12 +441,14 @@ namespace UniSpring.Background.Internal
             ReportElements(entry, now);
             var started = Stopwatch.GetTimestamp();
             entry.ApplyMarker.Begin();
+            entry.InCallback = true;
             try
             {
                 entry.Apply();
             }
             finally
             {
+                entry.InCallback = false;
                 entry.ApplyMarker.End();
                 var spent = Stopwatch.GetTimestamp() - started;
                 spentTicks += spent;
@@ -451,35 +533,43 @@ namespace UniSpring.Background.Internal
                 return;
             entry.Gone = true;
             m_Entries.Remove(entry);
-            if (!entry.InFlight)
+            if (!entry.InFlight && !entry.InCallback && TryFinishRetiringSafe(entry))
             {
                 Release(entry);
                 return;
             }
 
             entry.Cancelled = true;
-            if (entry.Poll(m_Pool))
+            if (entry.InFlight && !entry.InCallback)
+                entry.CancelWork(m_Pool);
+            if (!entry.InCallback && TryFinishRetiringSafe(entry))
             {
                 Retire(entry);
                 return;
             }
 
             entry.RetiredAt = m_Host.Now;
-            m_Retiring.Add(entry);
+            m_Retiring.Enqueue(entry);
         }
 
         /// <summary>The removed computations whose last round has ended are released.</summary>
         private void StepRetiring(double now)
         {
-            for (var index = m_Retiring.Count - 1; index >= 0; index--)
+            if (m_Retiring.Count == 0)
+                return;
+            // One retirement per frame with a budget; rotate unfinished work to prevent starvation.
+            var count = m_BudgetTicks > 0 ? Math.Min(1, m_Retiring.Count) : m_Retiring.Count;
+            for (var index = 0; index < count; index++)
             {
-                var entry = m_Retiring[index];
-                if (entry.Poll(m_Pool))
+                if (m_Retiring.Count == 0 || m_Stopped)
+                    break;
+                var entry = m_Retiring.Dequeue();
+                if (!entry.InCallback && TryFinishRetiringSafe(entry))
                 {
-                    m_Retiring.RemoveAt(index);
                     Retire(entry);
                     continue;
                 }
+                m_Retiring.Enqueue(entry);
 
                 var limit = m_Settings.stallWarnSeconds;
                 if (entry.RetireReported || limit <= 0f || now - entry.RetiredAt < limit)
@@ -490,15 +580,32 @@ namespace UniSpring.Background.Internal
             }
         }
 
+        /// <summary>
+        /// Poll is non-blocking, but a completed Unity JobHandle must still be completed before its
+        /// native resources are returned to the main thread. Never wait for a running round here.
+        /// </summary>
+        private bool TryFinishRetiring(Entry entry)
+            => !entry.InCallback && entry.Poll(m_Pool) && entry.CompleteReady(m_Pool);
+
+        private bool TryFinishRetiringSafe(Entry entry)
+        {
+            try { return TryFinishRetiring(entry); }
+            catch (Exception exception)
+            {
+                GameLog.Error("Background: completing " + entry.Name + " before release failed.", exception);
+                return false;
+            }
+        }
+
         /// <summary>The last round of a removed computation has ended: it is over and the computation is released.</summary>
-        private static void Retire(Entry entry)
+        private void Retire(Entry entry)
         {
             entry.InFlight = false;
             entry.TakeFailure();
             Release(entry);
         }
 
-        private static void Release(Entry entry)
+        private void Release(Entry entry)
         {
             try
             {
@@ -508,25 +615,41 @@ namespace UniSpring.Background.Internal
             {
                 GameLog.Error("Background: releasing the buffers of " + entry.Name + " failed.", exception);
             }
+            finally
+            {
+                // A gone entry cannot be replaced before release (AddEntry refuses a retiring target), so a
+                // single removal is enough; no identity lookup is needed.
+                m_ByTarget.Remove(entry.Target);
+            }
         }
 
         private void StepOnce()
         {
-            for (var index = m_Once.Count - 1; index >= 0; index--)
+            if (m_Once.Count == 0)
+                return;
+            var count = m_BudgetTicks > 0 ? Math.Min(1, m_Once.Count) : m_Once.Count;
+            for (var index = 0; index < count; index++)
             {
-                var once = m_Once[index];
+                if (m_Once.Count == 0 || m_Stopped)
+                    break;
+                var once = m_Once.Dequeue();
                 if (!once.Jobs.IsCompleted)
+                {
+                    m_Once.Enqueue(once);
                     continue;
-                m_Once.RemoveAt(index);
-                once.Jobs.Complete();
+                }
                 try
                 {
-                    once.Done();
+                    once.Jobs.Complete();
                 }
                 catch (Exception exception)
                 {
-                    GameLog.Error("Background: a callback of a one-off job failed.", exception);
+                    m_Once.Enqueue(once);
+                    GameLog.Error("Background: completing a one-off job failed; ownership is retained.", exception);
+                    continue;
                 }
+                try { once.Done(); }
+                catch (Exception exception) { GameLog.Error("Background: a callback of a one-off job failed.", exception); }
             }
         }
 
@@ -592,6 +715,8 @@ namespace UniSpring.Background.Internal
             AssertMainThread();
             if (settings == null)
                 throw new ArgumentNullException(nameof(settings));
+            if (m_Stopped || m_Shared.IsStopping)
+                throw new InvalidOperationException("UniSpring Background: the scheduler is stopping.");
             Use(settings);
         }
 
@@ -606,6 +731,7 @@ namespace UniSpring.Background.Internal
             if (inline && !m_Inline)
                 WaitAll(TimeoutMs(next));
             m_Settings = next;
+            m_BudgetTicks = BudgetTicks();
             m_Inline = inline;
             m_Shared.Inline = inline;
             m_Pool.Configure(next.workers, ThreadPriorityOf(next.threadPriority), next.lowEvery, next.normalEvery);
@@ -618,7 +744,8 @@ namespace UniSpring.Background.Internal
         private static ThreadPriority ThreadPriorityOf(string name)
         {
             ThreadPriority priority;
-            if (!string.IsNullOrEmpty(name) && Enum.TryParse(name, true, out priority))
+            if (!string.IsNullOrEmpty(name) && Enum.TryParse(name, true, out priority) &&
+                Enum.IsDefined(typeof(ThreadPriority), priority))
                 return priority;
             if (!string.IsNullOrEmpty(name))
                 GameLog.Warn("Background: unknown threadPriority '" + name + "'; BelowNormal is used.");
@@ -650,7 +777,13 @@ namespace UniSpring.Background.Internal
         private int TimeoutMs() => TimeoutMs(m_Settings);
 
         private static int TimeoutMs(BackgroundSettings settings)
-            => (int)(Math.Max(0f, settings != null ? settings.shutdownTimeoutSeconds : 5f) * 1000f);
+        {
+            var seconds = settings != null ? settings.shutdownTimeoutSeconds : 5f;
+            if (float.IsNaN(seconds) || seconds <= 0f)
+                return 0;
+            return seconds >= int.MaxValue / 1000f || float.IsInfinity(seconds)
+                ? int.MaxValue : (int)(seconds * 1000f);
+        }
 
         // ------------------------------------------------------------------ statistics
 
@@ -722,45 +855,76 @@ namespace UniSpring.Background.Internal
         /// </summary>
         public void Stop()
         {
+            AssertMainThread();
             if (m_Stopped)
                 return;
+            var watch = Stopwatch.StartNew();
+            var timeout = TimeoutMs();
             m_Stopped = true;
+            m_Next = null;
+            m_Shared.Stop();
+            m_Pool.Close();
             for (var index = 0; index < m_Entries.Count; index++)
+            {
                 m_Entries[index].Cancelled = true;
-            var late = WaitAll(TimeoutMs());
+                if (m_Entries[index].InFlight && !m_Entries[index].InCallback)
+                    m_Entries[index].CancelWork(m_Pool);
+            }
+            var late = WaitAll(Left(watch, timeout));
             if (late != null)
                 GameLog.Warn("Background: still working when the container stopped: " + late + ".");
-            for (var index = 0; index < m_Entries.Count; index++)
+            var entries = m_Entries.ToArray();
+            m_Entries.Clear();
+            for (var index = 0; index < entries.Length; index++)
+                entries[index].Gone = true;
+            for (var index = 0; index < entries.Length; index++)
             {
-                var entry = m_Entries[index];
-                entry.Gone = true;
-                if (!entry.InFlight)
-                    Release(entry);
+                var entry = entries[index];
+                if (!entry.InFlight && !entry.InCallback && TryFinishRetiringSafe(entry))
+                {
+                    if (Left(watch, timeout) > 0)
+                        Release(entry);
+                    else
+                        BackgroundLoop.RetireLater(entry, m_Pool);
+                }
+                else
+                    BackgroundLoop.RetireLater(entry, m_Pool);
             }
 
-            m_Entries.Clear();
-            var watch = Stopwatch.StartNew();
-            for (var index = 0; index < m_Retiring.Count; index++)
+            foreach (var entry in m_Retiring)
             {
-                var entry = m_Retiring[index];
-                var left = Math.Max(0, TimeoutMs() - (int)watch.ElapsedMilliseconds);
-                if (entry.Wait(m_Pool, left))
+                if (entry.InCallback || Left(watch, timeout) == 0)
+                    BackgroundLoop.RetireLater(entry, m_Pool);
+                else if (entry.InFlight ? TryWait(entry, Left(watch, timeout)) : TryFinishRetiringSafe(entry))
                     Retire(entry);
                 else
+                {
+                    BackgroundLoop.RetireLater(entry, m_Pool);
                     GameLog.Warn("Background: still working when the container stopped: " + entry.Name +
                                  " (removed earlier); it is not released.");
+                }
             }
 
             m_Retiring.Clear();
-            for (var index = 0; index < m_Once.Count; index++)
+            foreach (var once in m_Once)
             {
-                var left = Math.Max(0, TimeoutMs() - (int)watch.ElapsedMilliseconds);
-                if (!JobWait.For(m_Once[index].Jobs, left))
+                if (Left(watch, timeout) == 0)
+                {
+                    BackgroundLoop.RetireLater(once.Jobs, once.Cleanup);
+                    continue;
+                }
+                if (!TryWait(once.Jobs, Left(watch, timeout)))
+                {
+                    BackgroundLoop.RetireLater(once.Jobs, once.Cleanup);
                     GameLog.Warn("Background: one-off jobs were still running when the container stopped.");
+                }
+                else
+                    CleanOneOff(once.Cleanup);
             }
 
             m_Once.Clear();
-            if (!m_Pool.Stop(TimeoutMs()))
+            var poolLeft = Left(watch, timeout);
+            if (!m_Pool.Stop(poolLeft))
                 GameLog.Warn("Background: a pool thread was still working when the pool stopped.");
         }
 
@@ -772,10 +936,9 @@ namespace UniSpring.Background.Internal
             for (var index = 0; index < m_Entries.Count; index++)
             {
                 var entry = m_Entries[index];
-                if (!entry.InFlight)
+                if (!entry.InFlight || entry.InCallback)
                     continue;
-                var left = Math.Max(0, timeoutMs - (int)watch.ElapsedMilliseconds);
-                if (entry.Wait(m_Pool, left))
+                if (TryWait(entry, Left(watch, timeoutMs)))
                 {
                     // Stopping: the round is over and never applied. Otherwise it stays in flight for the next step.
                     entry.InFlight = !m_Stopped;
@@ -786,6 +949,37 @@ namespace UniSpring.Background.Internal
             }
 
             return late;
+        }
+
+        private static int Left(Stopwatch watch, int timeoutMs)
+            => (int)Math.Max(0L, (long)timeoutMs - watch.ElapsedMilliseconds);
+
+        private bool TryWait(Entry entry, int remaining)
+        {
+            try { return entry.Wait(m_Pool, remaining); }
+            catch (Exception exception)
+            {
+                GameLog.Error("Background: completing " + entry.Name + " at shutdown failed; resources are retained.", exception);
+                return false;
+            }
+        }
+
+        private static bool TryWait(JobHandle jobs, int remaining)
+        {
+            try { return JobWait.For(jobs, remaining); }
+            catch (Exception exception)
+            {
+                GameLog.Error("Background: completing one-off jobs at shutdown failed; resources are retained.", exception);
+                return false;
+            }
+        }
+
+        private static void CleanOneOff(Action cleanup)
+        {
+            if (cleanup == null)
+                return;
+            try { cleanup(); }
+            catch (Exception exception) { GameLog.Error("Background: one-off shutdown cleanup failed.", exception); }
         }
 
         private void Remove(Entry entry)

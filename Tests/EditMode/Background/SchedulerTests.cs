@@ -590,7 +590,7 @@ namespace UniSpring.Background.Tests
         [Test]
         public void The_Apply_Budget_Puts_Later_Applies_Off_But_Never_A_High_One()
         {
-            var settings = new BackgroundSettings { mode = BackgroundSettings.ModeInline, applyBudgetMs = 1f };
+            var settings = new BackgroundSettings { mode = BackgroundSettings.ModeInline, frameBudgetMs = 1f };
             using (var harness = new BackgroundTestHarness(settings))
             {
                 var first = new Doubler { ApplySleepMs = 5 };
