@@ -71,8 +71,9 @@ change takes effect at once.
   `IBackgroundRegistry.Add(computation)`, which returns the `IDisposable` that
   removes it — as `ITickRegistry` does for ticks.
 
-Removing a computation waits for its round in flight (the one place besides
-shutdown and inline mode where the main thread waits) and does not apply it.
+Removing a computation never waits on the main thread: its round in flight is
+cancelled and never applied, and the computation is released once that work has
+ended (at a later step).
 A computation that implements `IBackgroundReleased` is then told
 (`OnReleased`, main thread): no work of it runs any more. That is where it
 frees what its rounds used. A component is told at the first step after Unity
@@ -167,7 +168,10 @@ m_Builder.Make(request).Then(frame => Put(frame)).Catch(failure => Fallback());
 The caller gets the `Pending<T>` at once; the body runs on the pool and
 `Then` / `Catch` are called on the main thread by the scheduler's step.
 `Discard()` drops the result: work that has not begun never does, and nothing
-is called. A failure nobody caught is logged.
+is called. A failure nobody caught is logged. When the container stops before
+the body ran (or a call comes after it stopped), the result is cancelled:
+`IsCancelled`, with an `OperationCanceledException` as its `Failure` — never
+left waiting, never thrown at the caller.
 
 - It is advice, like `[Transactional]`: only calls through the bean's interface
   are intercepted, a call the bean makes to itself is not, and on IL2CPP it
@@ -195,11 +199,12 @@ The settings are one object, `BackgroundSettings`, read from
 | `threadPriority` | `BelowNormal` | A `System.Threading.ThreadPriority` name. |
 | `mode` | `background` | `inline`: everything on the main thread, at once. |
 | `jobWorkers` | -1 | Unity's job worker threads; -1: left alone. |
-| `lowEvery` | 8 | Every N-th hand-out of work is from the low queue, so it never starves. |
-| `applyBudgetMs` | 0 | Milliseconds of `Apply` a frame; 0: no limit. |
+| `lowEvery` | 8 | The low queue goes first once it has waited this many hand-outs of work. |
+| `normalEvery` | 4 | The normal queue goes first once it has waited this many hand-outs, so `High` never starves it. |
+| `frameBudgetMs` | 0 | Milliseconds a frame for the scheduler's main-thread work: `Gather`, `Apply` (and `Compute` inline) and `[Async]` callbacks; 0: no limit. (`applyBudgetMs`, the 0.5.0 name, is read when this is 0.) |
 | `failureReportSeconds` | 10 | A failing computation is reported at most once in this time. |
 | `stallWarnSeconds` | 2 | A round in flight longer than this is warned about once; 0: never. |
-| `shutdownTimeoutSeconds` | 5 | How long rounds are waited for at shutdown and at removal. |
+| `shutdownTimeoutSeconds` | 5 | How long rounds, `[Async]` work and Unity jobs are waited for when the container stops. |
 | `overrides` | none | Per computation name: `every`, `priority`, `enabled`. |
 
 `IBackgroundSettings.Current` returns a copy and `Apply(settings)` puts a new
@@ -213,7 +218,10 @@ removing it.
 script's `Update`: results are in place before anything reads them, and the
 new rounds run while the main thread does the rest of the frame. With
 `applyBudgetMs` set, applies beyond the budget wait for the next frame in the
-same order; a `High` computation is applied anyway. Time is real time: rounds
+same order — the next step starts at the first computation it put off, so
+none is always last. A `High` computation is never put off: keep `High` for a
+few small ones. `[Async]` callbacks share the budget; at least one is
+delivered every frame. Time is real time: rounds
 go on while `Time.timeScale` is 0.
 
 **Inline mode** runs gather, compute and apply in one step on the main thread
@@ -244,7 +252,8 @@ frame loop or the other computations.
 
 Stopping is cooperative: nothing interrupts a thread. When the container
 stops, every round is cancelled and waited for within
-`shutdownTimeoutSeconds`; what was still running is named in a warning.
+`shutdownTimeoutSeconds` — Unity jobs too (watched, then completed); what was
+still running is named in a warning and not released.
 
 ## Statistics
 

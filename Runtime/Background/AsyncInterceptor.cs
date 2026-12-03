@@ -40,8 +40,8 @@ namespace UniSpring.Background
             var pending = call.Begin(m_Shared, invocation);
             if (m_Shared.Inline)
                 call.Run(0);
-            else
-                m_Shared.Pool.Enqueue(call, plan.Priority);
+            else if (!m_Shared.Pool.TryEnqueue(call, plan.Priority))
+                call.Dropped();
             return pending;
         }
 
@@ -80,6 +80,9 @@ namespace UniSpring.Background.Internal
         public abstract object Begin(BackgroundShared shared, IMethodInvocation invocation);
 
         public abstract void Run(int worker);
+
+        /// <summary>The pool stopped (or was stopped already) before the body ran: the result is cancelled.</summary>
+        public abstract void Dropped();
     }
 
     internal sealed class AsyncCall<T> : AsyncCall where T : class
@@ -108,6 +111,12 @@ namespace UniSpring.Background.Internal
             {
                 m_Pending.Fail(exception);
             }
+        }
+
+        public override void Dropped()
+        {
+            m_Invocation = null;
+            m_Pending.Cancel("the background pool stopped before the call ran");
         }
     }
 }

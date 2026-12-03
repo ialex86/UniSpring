@@ -258,7 +258,7 @@ namespace UniSpring.Background
         public int LatencyFrames;
         public long Failures;
 
-        /// <summary>Applies put off to a later frame by the apply budget.</summary>
+        /// <summary>Gathers and applies put off to a later frame by the frame budget.</summary>
         public long Deferred;
         public double SinceAppliedSeconds;
         public bool InFlight;

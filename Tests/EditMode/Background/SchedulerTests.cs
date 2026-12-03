@@ -187,6 +187,7 @@ namespace UniSpring.Background.Tests
 
                 registration.Dispose();
                 releaser.Join();
+                Assert.IsTrue(harness.PumpUntil(() => owning.Released == 1));
 
                 Assert.AreEqual(0, computing, "not released while its Compute still ran");
                 Assert.AreEqual(1, owning.Released);
@@ -287,6 +288,28 @@ namespace UniSpring.Background.Tests
 
                 Assert.AreEqual(0, doubler.Applies);
                 Assert.AreEqual(0, harness.Stats.Count);
+            }
+        }
+
+        [Test]
+        public void Removing_A_Computation_Never_Waits_On_The_Main_Thread()
+        {
+            using (var harness = Harness.Pool())
+            {
+                var owning = new OwningDoubler { Gate = new ManualResetEventSlim(false) };
+                var registration = harness.Add(owning);
+                harness.Pump();
+                Assert.IsTrue(harness.PumpUntil(() => owning.Computes == 1));
+
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                registration.Dispose();
+                harness.Pump(3);
+                Assert.Less(watch.ElapsedMilliseconds, 1000, "not the 5 s shutdown timeout");
+                Assert.AreEqual(0, owning.Released, "its Compute still runs");
+
+                owning.Gate.Set();
+                Assert.IsTrue(harness.PumpUntil(() => owning.Released == 1));
+                Assert.AreEqual(0, owning.Applies);
             }
         }
 
@@ -590,6 +613,28 @@ namespace UniSpring.Background.Tests
                 BackgroundStat stat;
                 Assert.IsTrue(harness.Stats.TryGet("Lamps", out stat));
                 Assert.AreEqual(1, stat.Deferred);
+            }
+        }
+
+        [Test]
+        public void The_Frame_Budget_Counts_Gathers_And_Lets_Every_Computation_Have_Its_Turn()
+        {
+            var settings = new BackgroundSettings { mode = BackgroundSettings.ModeInline, frameBudgetMs = 1f };
+            using (var harness = new BackgroundTestHarness(settings))
+            {
+                var first = new Doubler { ApplySleepMs = 3 };
+                var second = new Doubler { ApplySleepMs = 3 };
+                var third = new Doubler { ApplySleepMs = 3 };
+                harness.Add(first);
+                harness.Add(second);
+                harness.Add(third);
+
+                harness.Pump(3);
+
+                Assert.AreEqual(1, first.Applies);
+                Assert.AreEqual(1, second.Applies, "the step starts where the last one stopped");
+                Assert.AreEqual(1, third.Applies, "the last computation is not starved by the first");
+                Assert.AreEqual(1, third.Gathers, "a gather is put off too, once the frame is spent");
             }
         }
 

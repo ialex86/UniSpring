@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 
@@ -8,6 +9,12 @@ namespace UniSpring.Background.Internal
     internal interface IPoolWork
     {
         void Run(int worker);
+
+        /// <summary>
+        /// The pool stopped before any thread took this copy: it never runs. Called once per dropped copy, on the
+        /// thread that stopped the pool, outside the pool's lock.
+        /// </summary>
+        void Dropped();
     }
 
     /// <summary>A ring of waiting work; used under the pool's gate only.</summary>
@@ -62,8 +69,11 @@ namespace UniSpring.Background.Internal
             return removed;
         }
 
-        public void Clear()
+        /// <summary>Takes every waiting item out, into <paramref name="into"/>.</summary>
+        public void Drain(List<IPoolWork> into)
         {
+            for (var index = 0; index < Count; index++)
+                into.Add(m_Items[(m_Head + index) % m_Items.Length]);
             Array.Clear(m_Items, 0, m_Items.Length);
             m_Head = 0;
             Count = 0;
@@ -82,7 +92,8 @@ namespace UniSpring.Background.Internal
     /// <summary>
     /// The one pool of threads every background computation works on. Its threads are its own (never the .NET
     /// thread pool, never Unity's job workers), started when the first work arrives; how many there are, their
-    /// priority and how often the low queue is served come from the settings and may change while it runs. A
+    /// priority and how often the normal and the low queue are served first come from the settings and may change
+    /// while it runs: high work goes first, but neither of the others waits more than its turn. A
     /// thread has a slot (0 .. <see cref="Capacity"/> - 1) for the whole of its life: per-thread contexts are
     /// indexed by it. Handing work over allocates nothing.
     /// </summary>
@@ -96,7 +107,9 @@ namespace UniSpring.Background.Internal
         private int m_Threads;
         private int m_Busy;
         private int m_LowEvery = 8;
-        private int m_HandedOut;
+        private int m_NormalEvery = 4;
+        private int m_SinceLow;
+        private int m_SinceNormal;
         private ThreadPriority m_Priority = ThreadPriority.BelowNormal;
         private bool m_Stopped;
         private long m_BusyTicks;
@@ -171,13 +184,14 @@ namespace UniSpring.Background.Internal
         /// The number of threads (0: automatic), their priority and the low queue's turn. Fewer threads: the
         /// surplus ones end after the work they are on; more: started when work next arrives.
         /// </summary>
-        public void Configure(int workers, ThreadPriority priority, int lowEvery)
+        public void Configure(int workers, ThreadPriority priority, int lowEvery, int normalEvery = 4)
         {
             lock (m_Gate)
             {
                 m_Target = Math.Min(Capacity, workers <= 0 ? Auto(Capacity) : workers);
                 m_Priority = priority;
                 m_LowEvery = Math.Max(2, lowEvery);
+                m_NormalEvery = Math.Max(2, normalEvery);
                 if (HasWork())
                     EnsureThreads();
                 Monitor.PulseAll(m_Gate);
@@ -187,12 +201,19 @@ namespace UniSpring.Background.Internal
         /// <summary><paramref name="copies"/> of <paramref name="work"/> wait for a thread each.</summary>
         public void Enqueue(IPoolWork work, BackgroundPriority priority, int copies = 1)
         {
+            if (!TryEnqueue(work, priority, copies))
+                throw new InvalidOperationException("UniSpring Background: the pool is stopped.");
+        }
+
+        /// <summary>As <see cref="Enqueue"/>; false (and nothing queued) when the pool is stopped.</summary>
+        public bool TryEnqueue(IPoolWork work, BackgroundPriority priority, int copies = 1)
+        {
             if (work == null)
                 throw new ArgumentNullException(nameof(work));
             lock (m_Gate)
             {
                 if (m_Stopped)
-                    throw new InvalidOperationException("UniSpring Background: the pool is stopped.");
+                    return false;
                 var queue = m_Queues[(int)priority];
                 for (var copy = 0; copy < copies; copy++)
                     queue.Enqueue(work);
@@ -202,6 +223,8 @@ namespace UniSpring.Background.Internal
                 else
                     Monitor.PulseAll(m_Gate);
             }
+
+            return true;
         }
 
         /// <summary>Takes the copies of <paramref name="work"/> that no thread has picked up yet out of the queues.</summary>
@@ -226,12 +249,30 @@ namespace UniSpring.Background.Internal
         public bool Stop(int timeoutMs)
         {
             var watch = Stopwatch.StartNew();
+            var dropped = new List<IPoolWork>();
             lock (m_Gate)
             {
                 m_Stopped = true;
                 for (var index = 0; index < m_Queues.Length; index++)
-                    m_Queues[index].Clear();
+                    m_Queues[index].Drain(dropped);
                 Monitor.PulseAll(m_Gate);
+            }
+
+            // Outside the lock: what waits for this work (an [Async] caller, a waiter on a chunk job) is told.
+            for (var index = 0; index < dropped.Count; index++)
+            {
+                try
+                {
+                    dropped[index].Dropped();
+                }
+                catch (Exception exception)
+                {
+                    Interlocked.CompareExchange(ref m_Fault, exception, null);
+                }
+            }
+
+            lock (m_Gate)
+            {
                 while (m_Threads > 0)
                 {
                     var left = timeoutMs - (int)watch.ElapsedMilliseconds;
@@ -265,26 +306,36 @@ namespace UniSpring.Background.Internal
             }
         }
 
-        /// <summary>Under the gate: the next work, the low queue's every N-th time first.</summary>
+        /// <summary>
+        /// Under the gate: the next work. High first; but a queue that has not been served for its number of
+        /// hand-outs (normal: <c>normalEvery</c>, low: <c>lowEvery</c>) goes first, so a steady stream of more
+        /// urgent work never starves it.
+        /// </summary>
         private IPoolWork Take()
         {
-            m_HandedOut++;
-            if (m_HandedOut >= m_LowEvery)
-            {
-                m_HandedOut = 0;
-                var low = m_Queues[(int)BackgroundPriority.Low].Dequeue();
-                if (low != null)
-                    return low;
-            }
-
+            m_SinceLow++;
+            m_SinceNormal++;
+            if (m_SinceLow >= m_LowEvery && m_Queues[(int)BackgroundPriority.Low].Count > 0)
+                return From(BackgroundPriority.Low);
+            if (m_SinceNormal >= m_NormalEvery && m_Queues[(int)BackgroundPriority.Normal].Count > 0)
+                return From(BackgroundPriority.Normal);
             for (var index = 0; index < m_Queues.Length; index++)
             {
-                var work = m_Queues[index].Dequeue();
-                if (work != null)
-                    return work;
+                if (m_Queues[index].Count > 0)
+                    return From((BackgroundPriority)index);
             }
 
             return null;
+        }
+
+        /// <summary>Under the gate: the next work of that queue; a queue that is served starts counting again.</summary>
+        private IPoolWork From(BackgroundPriority priority)
+        {
+            if (priority == BackgroundPriority.Low)
+                m_SinceLow = 0;
+            if (priority == BackgroundPriority.Normal)
+                m_SinceNormal = 0;
+            return m_Queues[(int)priority].Dequeue();
         }
 
         private void Work(object state)
@@ -392,6 +443,16 @@ namespace UniSpring.Background.Internal
                     m_Outstanding--;
                     Monitor.PulseAll(m_Lock);
                 }
+            }
+        }
+
+        /// <summary>A copy the stopped pool dropped: it will not come.</summary>
+        public void Dropped()
+        {
+            lock (m_Lock)
+            {
+                m_Outstanding--;
+                Monitor.PulseAll(m_Lock);
             }
         }
 

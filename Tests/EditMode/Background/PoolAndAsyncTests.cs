@@ -29,6 +29,10 @@ namespace UniSpring.Background.Tests
                 m_Gate = gate;
             }
 
+            public int DroppedCount;
+
+            public void Dropped() => DroppedCount++;
+
             public void Run(int worker)
             {
                 Slot = worker;
@@ -108,6 +112,47 @@ namespace UniSpring.Background.Tests
             Assert.AreEqual(-1, pool.CurrentSlot, "the test's thread is not a pool thread");
             Assert.IsTrue(pool.Stop(2000));
             Assert.AreEqual(0, pool.Threads);
+        }
+
+        [Test]
+        public void A_Stream_Of_High_Work_Does_Not_Starve_Normal_Work()
+        {
+            var pool = new WorkerPool(4);
+            pool.Configure(1, ThreadPriority.Normal, 100, 4);
+            var order = new List<string>();
+            var gate = new ManualResetEventSlim(false);
+            pool.Enqueue(new Note(order, "blocker", gate), BackgroundPriority.Normal);
+            Assert.IsTrue(Until(() => pool.Busy == 1));
+
+            pool.Enqueue(new Note(order, "normal"), BackgroundPriority.Normal);
+            for (var index = 0; index < 12; index++)
+                pool.Enqueue(new Note(order, "high" + index), BackgroundPriority.High);
+            gate.Set();
+
+            Assert.IsTrue(Until(() => { lock (order) return order.Count == 14; }));
+            Assert.Less(order.IndexOf("normal"), 5, "normal waited at most its turn: " + string.Join(",", order));
+            Assert.IsTrue(pool.Stop(2000));
+        }
+
+        [Test]
+        public void Stopping_Tells_Every_Copy_That_Never_Ran()
+        {
+            var pool = new WorkerPool(4);
+            pool.Configure(1, ThreadPriority.Normal, 8);
+            var order = new List<string>();
+            var gate = new ManualResetEventSlim(false);
+            pool.Enqueue(new Note(order, "blocker", gate), BackgroundPriority.Normal);
+            Assert.IsTrue(Until(() => pool.Busy == 1));
+            var waiting = new Note(order, "waiting");
+            pool.Enqueue(waiting, BackgroundPriority.Low, 3);
+
+            Assert.IsFalse(pool.Stop(50), "the blocker is still running");
+            gate.Set();
+
+            Assert.AreEqual(3, waiting.DroppedCount);
+            Assert.IsFalse(pool.TryEnqueue(waiting, BackgroundPriority.Normal));
+            Assert.IsTrue(Until(() => pool.Threads == 0));
+            Assert.AreEqual(new[] { "blocker" }, order.ToArray());
         }
 
         [Test]
@@ -291,6 +336,36 @@ namespace UniSpring.Background.Tests
         }
 
         [Test]
+        public void An_Async_Call_The_Pool_Dropped_Or_Refused_Is_Cancelled_Not_Left_Waiting()
+        {
+            var settings = new BackgroundSettings
+            {
+                mode = BackgroundSettings.ModeBackground, workers = 1, shutdownTimeoutSeconds = 0.1f
+            };
+            var harness = new BackgroundTestHarness(settings);
+            var shared = SharedOf(harness);
+            var blocker = new Doubler { Gate = new ManualResetEventSlim(false) };
+            harness.Add(blocker);
+            harness.Pump();
+            Assert.IsTrue(harness.PumpUntil(() => harness.Stats.Pool.Busy == 1 && blocker.Computes == 1),
+                "the only worker is busy with the blocker");
+
+            var frames = new Frames();
+            var queued = (Pending<Frame>)Advice(shared).Invoke(new Call(frames, 1));
+            Assert.AreEqual(1, harness.Stats.Pool.QueuedLow, "the call waits in the low queue");
+            harness.Dispose();
+            blocker.Gate.Set();
+            var refused = (Pending<Frame>)Advice(shared).Invoke(new Call(new Frames(), 2));
+
+            Assert.AreEqual(0, frames.Thread, "the queued call never ran");
+            Assert.IsTrue(queued.IsDone, "the queued call ended");
+            Assert.IsTrue(queued.IsCancelled, "the queued call was cancelled: " + queued.Failure);
+            Assert.IsInstanceOf<OperationCanceledException>(queued.Failure);
+            Assert.IsTrue(refused.IsCancelled, "a call after the stop does not throw: it is cancelled");
+            Assert.AreEqual(0, m_Log.Count("ERROR"), "a cancellation is not an error");
+        }
+
+        [Test]
         public void Inline_An_Async_Call_Runs_Here_And_Then_Waits_For_The_Step()
         {
             using (var harness = Harness.Inline())
@@ -348,6 +423,83 @@ namespace UniSpring.Background.Tests
                 harness.Add(culler);
                 harness.Pump();
                 Assert.AreEqual(1, culler.Applies, "inline: the jobs are completed and applied in the same pump");
+            }
+        }
+
+        private static volatile bool s_LetSpinGo;
+
+        private struct SpinJob : IJob
+        {
+            public void Execute()
+            {
+                while (!s_LetSpinGo)
+                    Thread.Sleep(1);
+            }
+        }
+
+        [Background]
+        private sealed class Spinner : IBackgroundJob, IBackgroundReleased
+        {
+            public int Released;
+
+            public bool Gather() => true;
+
+            public JobHandle Schedule() => new SpinJob().Schedule();
+
+            public void Apply()
+            {
+            }
+
+            public void OnReleased() => Released++;
+        }
+
+        [Test]
+        public void Jobs_That_Do_Not_End_Are_Waited_For_Only_Within_The_Timeout()
+        {
+            s_LetSpinGo = false;
+            var settings = new BackgroundSettings { mode = BackgroundSettings.ModeBackground, shutdownTimeoutSeconds = 0.2f };
+            var harness = new BackgroundTestHarness(settings);
+            var spinner = new Spinner();
+            try
+            {
+                harness.Add(spinner);
+                harness.Pump();
+
+                var watch = System.Diagnostics.Stopwatch.StartNew();
+                harness.Dispose();
+
+                Assert.Less(watch.ElapsedMilliseconds, 2000, "the stop was bounded by its timeout");
+                Assert.AreEqual(0, spinner.Released, "arrays still in use by the jobs are not released");
+                StringAssert.Contains("Spinner", m_Log.Last("WARN"));
+            }
+            finally
+            {
+                s_LetSpinGo = true;
+            }
+        }
+
+        [Test]
+        public void Async_Callbacks_Share_The_Frame_Budget()
+        {
+            var settings = new BackgroundSettings { mode = BackgroundSettings.ModeInline, frameBudgetMs = 1f };
+            using (var harness = new BackgroundTestHarness(settings))
+            {
+                var shared = SharedOf(harness);
+                var called = 0;
+                for (var index = 0; index < 3; index++)
+                {
+                    var pending = (Pending<Frame>)Advice(shared).Invoke(new Call(new Frames(), index));
+                    pending.Then(frame =>
+                    {
+                        called++;
+                        Thread.Sleep(3);
+                    });
+                }
+
+                harness.Pump();
+                Assert.AreEqual(1, called, "one callback spent the frame");
+                harness.Pump(2);
+                Assert.AreEqual(3, called);
             }
         }
 

@@ -45,6 +45,10 @@ namespace UniSpring.Background.Internal
         public bool Requested;
         public bool DiscardRound;
         public bool StallReported;
+
+        /// <summary>Removed while a round was in flight: released once that round's work has ended.</summary>
+        public double RetiredAt;
+        public bool RetireReported;
         public bool Started;
         public double StartedAt;
         public double AppliedAt;
@@ -234,6 +238,17 @@ namespace UniSpring.Background.Internal
                 return m_Done;
         }
 
+        /// <summary>The stopped pool dropped the round before it ran: it is over, and never applied.</summary>
+        public void Dropped()
+        {
+            Cancelled = true;
+            lock (m_Lock)
+            {
+                m_Done = true;
+                Monitor.PulseAll(m_Lock);
+            }
+        }
+
         public override bool Wait(WorkerPool pool, int timeoutMs)
         {
             // Work no thread picked up yet never runs: nothing to wait for.
@@ -420,6 +435,35 @@ namespace UniSpring.Background.Internal
         }
     }
 
+    /// <summary>Waiting for Unity jobs with a limit (main thread).</summary>
+    internal static class JobWait
+    {
+        /// <summary>
+        /// Completes <paramref name="jobs"/> once they are done; false, leaving them running, when
+        /// <paramref name="timeoutMs"/> ran out first. Below zero: no limit.
+        /// </summary>
+        public static bool For(JobHandle jobs, int timeoutMs)
+        {
+            if (timeoutMs < 0)
+            {
+                jobs.Complete();
+                return true;
+            }
+
+            JobHandle.ScheduleBatchedJobs();
+            var watch = Stopwatch.StartNew();
+            while (!jobs.IsCompleted)
+            {
+                if (watch.ElapsedMilliseconds >= timeoutMs)
+                    return false;
+                Thread.Sleep(1);
+            }
+
+            jobs.Complete();
+            return true;
+        }
+    }
+
     /// <summary>An entry whose elements may fail one by one.</summary>
     internal interface IElementFailures
     {
@@ -458,10 +502,16 @@ namespace UniSpring.Background.Internal
 
         public override bool Poll(WorkerPool pool) => !m_Scheduled || m_Handle.IsCompleted;
 
+        /// <summary>
+        /// Unity cannot wait for jobs with a limit, so the handle is watched until it is done or the time runs out;
+        /// only then is it completed. False: the jobs are still running (and their arrays still in use).
+        /// </summary>
         public override bool Wait(WorkerPool pool, int timeoutMs)
         {
-            if (m_Scheduled)
-                m_Handle.Complete();
+            if (!m_Scheduled)
+                return true;
+            if (!JobWait.For(m_Handle, timeoutMs))
+                return false;
             m_Scheduled = false;
             return true;
         }

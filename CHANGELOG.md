@@ -4,6 +4,28 @@ All notable changes to this package are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - 2026-12-03
+
+### Fixed
+
+- Background: removing a computation (a destroyed component, a disposed
+  registration) no longer waits on the main thread for its round in flight —
+  up to the shutdown timeout before. The round is cancelled and the
+  computation is released (`IBackgroundReleased`) at a later step, once its
+  work has ended.
+- Background: an `[Async]` call the pool dropped when the container stopped,
+  or one made after that, ends cancelled (`Pending<T>.IsCancelled`, an
+  `OperationCanceledException`) instead of waiting forever or throwing.
+- Background: Unity jobs are waited for within `shutdownTimeoutSeconds` like
+  the rest (the handle is watched, then completed), one-off jobs included.
+- Background: a steady stream of `High` work no longer starves `Normal` work:
+  the normal queue goes first once it has waited `normalEvery` (4) hand-outs.
+- Background: the frame budget covers all of the scheduler's main-thread work
+  — `Gather`, `Apply` (and inline `Compute`) and `[Async]` callbacks — and the
+  next step starts at the first computation it put off, so none is always
+  last. The setting is now `frameBudgetMs`; `applyBudgetMs` is still read.
+  `High` computations stay outside the budget.
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

@@ -29,10 +29,20 @@ namespace UniSpring.Background
         /// <summary>Worker threads of Unity's job system; -1: left as they are.</summary>
         public int jobWorkers = -1;
 
-        /// <summary>Every N-th hand-out of work is from the low queue, so it never starves.</summary>
+        /// <summary>The low queue is served first when it has waited this many hand-outs of work, so it never starves.</summary>
         public int lowEvery = 8;
 
-        /// <summary>Milliseconds of Apply a frame; 0: no limit. High-priority computations are applied anyway.</summary>
+        /// <summary>The normal queue is served first when it has waited this many hand-outs, so high work never starves it.</summary>
+        public int normalEvery = 4;
+
+        /// <summary>
+        /// Milliseconds a frame for the scheduler's work on the main thread: Gather, Apply (and Compute in inline
+        /// mode) and the callbacks of [Async] results. 0: no limit. What is put off runs first in the next frame;
+        /// high-priority computations are never put off.
+        /// </summary>
+        public float frameBudgetMs;
+
+        /// <summary>Old name of <see cref="frameBudgetMs"/> (0.5.0), read when that is 0.</summary>
         public float applyBudgetMs;
 
         /// <summary>A failing computation is reported at most once in this many seconds.</summary>

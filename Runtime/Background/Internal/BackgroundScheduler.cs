@@ -32,8 +32,9 @@ namespace UniSpring.Background.Internal
     /// <summary>
     /// The scheduler of the background computations: one step a frame on the main thread. For every computation it
     /// decides what the business code never sees — wait for the round in flight, apply the one that is done, or
-    /// gather and send the next. The main thread never waits for work, except when a computation is removed, when
-    /// the container stops and in inline mode.
+    /// gather and send the next. The main thread never waits for work, except when the container stops (within the
+    /// shutdown timeout) and in inline mode: a computation removed while its round runs is released at a later
+    /// step, once that work has ended.
     /// </summary>
     internal sealed class BackgroundScheduler :
         IBackgroundRegistry, IBackgroundRounds, IBackgroundParallel, IBackgroundSettings, IBackgroundStats
@@ -43,6 +44,9 @@ namespace UniSpring.Background.Internal
         private readonly WorkerPool m_Pool;
         private readonly List<Entry> m_Entries = new List<Entry>();
         private readonly List<Entry> m_Stepping = new List<Entry>();
+
+        /// <summary>Removed while their round ran: released once that work has ended.</summary>
+        private readonly List<Entry> m_Retiring = new List<Entry>();
         private readonly ConditionalWeakTable<object, Entry> m_ByTarget = new ConditionalWeakTable<object, Entry>();
         private readonly List<OnceJob> m_Once = new List<OnceJob>();
         private readonly ForJob[] m_ForJobs;
@@ -53,6 +57,9 @@ namespace UniSpring.Background.Internal
         private long m_Frame;
         private long m_StatBusyTicks;
         private long m_StatAt;
+
+        /// <summary>With a frame budget: the computation the next step starts at (the first one put off last time).</summary>
+        private int m_Cursor;
 
         /// <summary>Tests: a round is applied this many steps after its start at the earliest.</summary>
         internal int Delay;
@@ -184,29 +191,49 @@ namespace UniSpring.Background.Internal
             m_Frame++;
             var now = m_Host.Now;
             ReportPoolFault();
+            StepRetiring(now);
 
-            var applyTicks = 0L;
+            var budget = BudgetTicks();
+            var spent = 0L;
             var jobs = false;
             m_Stepping.Clear();
             m_Stepping.AddRange(m_Entries);
-            for (var index = 0; index < m_Stepping.Count; index++)
-                Step(m_Stepping[index], now, ref applyTicks, ref jobs);
+            var count = m_Stepping.Count;
+            // With a budget the step starts where the last one had to stop, so no computation is always last.
+            var start = budget > 0 && count > 0 ? m_Cursor % count : 0;
+            var putOff = -1;
+            for (var offset = 0; offset < count; offset++)
+            {
+                var index = (start + offset) % count;
+                if (!Step(m_Stepping[index], now, budget, ref spent, ref jobs) && putOff < 0)
+                    putOff = index;
+            }
+
+            m_Cursor = putOff >= 0 ? putOff : 0;
             m_Stepping.Clear();
 
             StepOnce();
-            m_Shared.Deliver();
+            m_Shared.Deliver(budget > 0 ? Math.Max(0L, budget - spent) : -1L);
             if (jobs)
                 m_Host.FlushJobs();
         }
 
-        private void Step(Entry entry, double now, ref long applyTicks, ref bool jobs)
+        /// <summary>The frame budget in stopwatch ticks; 0: none.</summary>
+        private long BudgetTicks()
+        {
+            var ms = m_Settings.frameBudgetMs > 0f ? m_Settings.frameBudgetMs : m_Settings.applyBudgetMs;
+            return ms > 0f ? (long)(ms * Stopwatch.Frequency / 1000.0) : 0L;
+        }
+
+        /// <summary>One computation's part of the frame; false when the frame budget put something of it off.</summary>
+        private bool Step(Entry entry, double now, long budget, ref long spent, ref bool jobs)
         {
             if (entry.Gone)
-                return;
+                return true;
             if (!m_Host.IsAlive(entry.Target))
             {
                 Drop(entry);
-                return;
+                return true;
             }
 
             try
@@ -217,39 +244,55 @@ namespace UniSpring.Background.Internal
                     if (!Ready(entry))
                     {
                         Stall(entry, now);
-                        return;
+                        return true;
                     }
 
-                    if (OverBudget(entry, applyTicks))
+                    if (OverBudget(entry, budget, spent))
                     {
                         entry.Stat.Deferred++;
-                        return;
+                        return false;
                     }
 
-                    Finish(entry, now, ref applyTicks);
+                    Finish(entry, now, ref spent);
                     if (entry.Gone)
-                        return;
+                        return true;
                 }
 
-                if (!MayStart(entry, now) || !Start(entry, now, ref jobs))
-                    return;
-                if (m_Inline && Ready(entry))
-                    Finish(entry, now, ref applyTicks);
+                if (!MayStart(entry, now))
+                    return true;
+                if (OverBudget(entry, budget, spent))
+                {
+                    entry.Stat.Deferred++;
+                    return false;
+                }
+
+                var started = Stopwatch.GetTimestamp();
+                var sent = Start(entry, now, ref jobs);
+                spent += Stopwatch.GetTimestamp() - started;
+                if (!sent || !m_Inline || !Ready(entry))
+                    return true;
+                if (OverBudget(entry, budget, spent))
+                {
+                    entry.Stat.Deferred++;
+                    return false;
+                }
+
+                Finish(entry, now, ref spent);
             }
             catch (Exception exception)
             {
                 Fail(entry, exception, now);
             }
+
+            return true;
         }
 
         private bool Ready(Entry entry)
             => !Hold && entry.FramesInFlight >= Delay && entry.Poll(m_Pool);
 
-        private bool OverBudget(Entry entry, long applyTicks)
-        {
-            var budget = m_Settings.applyBudgetMs;
-            return budget > 0f && entry.Priority != BackgroundPriority.High && Ms(applyTicks) >= budget;
-        }
+        /// <summary>The frame's budget is spent; a high-priority computation is never put off.</summary>
+        private static bool OverBudget(Entry entry, long budget, long spent)
+            => budget > 0 && entry.Priority != BackgroundPriority.High && spent >= budget;
 
         /// <summary>
         /// A round may start: the pace is counted from the start of the last round and read now, so a setting
@@ -297,7 +340,7 @@ namespace UniSpring.Background.Internal
         }
 
         /// <summary>The round in flight is done: applied, unless it was discarded or its work failed.</summary>
-        private void Finish(Entry entry, double now, ref long applyTicks)
+        private void Finish(Entry entry, double now, ref long spentTicks)
         {
             entry.InFlight = false;
             Smooth(ref entry.Stat.LastComputeMs, ref entry.Stat.ComputeMs, Ms(entry.ComputeTicks));
@@ -326,7 +369,7 @@ namespace UniSpring.Background.Internal
             {
                 entry.ApplyMarker.End();
                 var spent = Stopwatch.GetTimestamp() - started;
-                applyTicks += spent;
+                spentTicks += spent;
                 Smooth(ref entry.Stat.LastApplyMs, ref entry.Stat.ApplyMs, Ms(spent));
             }
 
@@ -397,7 +440,11 @@ namespace UniSpring.Background.Internal
             GameLog.Error("Background: work on the pool let an exception through.", fault);
         }
 
-        /// <summary>Removes the computation: a round in flight is waited for and not applied, then the buffers go.</summary>
+        /// <summary>
+        /// Removes the computation without waiting: its round in flight is cancelled and never applied, and it is
+        /// released (buffers, <see cref="IBackgroundReleased"/>) as soon as no work of it runs — now, or at a later
+        /// step.
+        /// </summary>
         private void Drop(Entry entry)
         {
             if (entry.Gone)
@@ -411,14 +458,42 @@ namespace UniSpring.Background.Internal
             }
 
             entry.Cancelled = true;
-            entry.InFlight = false;
-            if (!entry.Wait(m_Pool, TimeoutMs()))
+            if (entry.Poll(m_Pool))
             {
-                GameLog.Warn("Background: " + entry.Name + " was removed while a round of it was still running; " +
-                             "its buffers are left as they are.");
+                Retire(entry);
                 return;
             }
 
+            entry.RetiredAt = m_Host.Now;
+            m_Retiring.Add(entry);
+        }
+
+        /// <summary>The removed computations whose last round has ended are released.</summary>
+        private void StepRetiring(double now)
+        {
+            for (var index = m_Retiring.Count - 1; index >= 0; index--)
+            {
+                var entry = m_Retiring[index];
+                if (entry.Poll(m_Pool))
+                {
+                    m_Retiring.RemoveAt(index);
+                    Retire(entry);
+                    continue;
+                }
+
+                var limit = m_Settings.stallWarnSeconds;
+                if (entry.RetireReported || limit <= 0f || now - entry.RetiredAt < limit)
+                    continue;
+                entry.RetireReported = true;
+                GameLog.Warn("Background: " + entry.Name + " was removed " + limit + " s ago and its last round is " +
+                             "still running; it is released when that round ends.");
+            }
+        }
+
+        /// <summary>The last round of a removed computation has ended: it is over and the computation is released.</summary>
+        private static void Retire(Entry entry)
+        {
+            entry.InFlight = false;
             entry.TakeFailure();
             Release(entry);
         }
@@ -440,7 +515,7 @@ namespace UniSpring.Background.Internal
             for (var index = m_Once.Count - 1; index >= 0; index--)
             {
                 var once = m_Once[index];
-                if (!m_Inline && !once.Jobs.IsCompleted)
+                if (!once.Jobs.IsCompleted)
                     continue;
                 m_Once.RemoveAt(index);
                 once.Jobs.Complete();
@@ -533,7 +608,7 @@ namespace UniSpring.Background.Internal
             m_Settings = next;
             m_Inline = inline;
             m_Shared.Inline = inline;
-            m_Pool.Configure(next.workers, ThreadPriorityOf(next.threadPriority), next.lowEvery);
+            m_Pool.Configure(next.workers, ThreadPriorityOf(next.threadPriority), next.lowEvery, next.normalEvery);
             if (next.jobWorkers >= 0)
                 m_Host.SetJobWorkers(next.jobWorkers);
             for (var index = 0; index < m_Entries.Count; index++)
@@ -664,8 +739,26 @@ namespace UniSpring.Background.Internal
             }
 
             m_Entries.Clear();
+            var watch = Stopwatch.StartNew();
+            for (var index = 0; index < m_Retiring.Count; index++)
+            {
+                var entry = m_Retiring[index];
+                var left = Math.Max(0, TimeoutMs() - (int)watch.ElapsedMilliseconds);
+                if (entry.Wait(m_Pool, left))
+                    Retire(entry);
+                else
+                    GameLog.Warn("Background: still working when the container stopped: " + entry.Name +
+                                 " (removed earlier); it is not released.");
+            }
+
+            m_Retiring.Clear();
             for (var index = 0; index < m_Once.Count; index++)
-                m_Once[index].Jobs.Complete();
+            {
+                var left = Math.Max(0, TimeoutMs() - (int)watch.ElapsedMilliseconds);
+                if (!JobWait.For(m_Once[index].Jobs, left))
+                    GameLog.Warn("Background: one-off jobs were still running when the container stopped.");
+            }
+
             m_Once.Clear();
             if (!m_Pool.Stop(TimeoutMs()))
                 GameLog.Warn("Background: a pool thread was still working when the pool stopped.");

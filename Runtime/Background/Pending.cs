@@ -91,6 +91,19 @@ namespace UniSpring.Background
             }
         }
 
+        /// <summary>
+        /// The work never ran: the pool stopped first (the container is stopping). <see cref="Failure"/> is then an
+        /// <see cref="OperationCanceledException"/>. Not the same as <see cref="Discard"/>, which the caller asks for.
+        /// </summary>
+        public bool IsCancelled
+        {
+            get
+            {
+                lock (m_Lock)
+                    return m_State == Broken && m_Failure is OperationCanceledException;
+            }
+        }
+
         /// <summary>What the work failed with; null while it runs and when it did not fail.</summary>
         public Exception Failure
         {
@@ -192,6 +205,9 @@ namespace UniSpring.Background
             Queue();
         }
 
+        /// <summary>The work will never run: ends as a failure with an <see cref="OperationCanceledException"/>.</summary>
+        internal void Cancel(string why) => Fail(new OperationCanceledException("UniSpring Background: " + why + "."));
+
         /// <summary>Ends this result as <paramref name="inner"/> (what the body returned) ended.</summary>
         internal void Follow(Pending<T> inner)
         {
@@ -243,7 +259,8 @@ namespace UniSpring.Background
                 failure = m_Failure;
                 m_Then = null;
                 m_Catch = null;
-                var unheard = m_Shared != null && m_State == Broken && failed == null && !m_Observed && !m_Delivered;
+                var unheard = m_Shared != null && m_State == Broken && failed == null && !m_Observed && !m_Delivered &&
+                              !(m_Failure is OperationCanceledException);
                 m_Delivered = true;
                 m_Observed |= failed != null;
                 if (unheard)

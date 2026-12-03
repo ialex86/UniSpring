@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using UniSpring.DependencyInjection;
 using UniSpring.Logging;
 
@@ -28,12 +29,20 @@ namespace UniSpring.Background.Internal
         /// <summary>Any thread: the result has something to call on the main thread.</summary>
         public void Deliver(Pending pending) => m_Delivery.Enqueue(pending);
 
-        /// <summary>Main thread: calls what waits for the results that ended.</summary>
-        public void Deliver()
+        /// <summary>
+        /// Main thread: calls what waits for the results that ended, within <paramref name="budgetTicks"/> of
+        /// stopwatch time (below zero: all of them). At least one is delivered every call, so delivery never stops;
+        /// the rest wait for the next frame.
+        /// </summary>
+        public void Deliver(long budgetTicks = -1)
         {
+            var started = Stopwatch.GetTimestamp();
+            var delivered = 0;
             Pending pending;
-            while (m_Delivery.TryDequeue(out pending))
+            while ((budgetTicks < 0 || delivered == 0 || Stopwatch.GetTimestamp() - started < budgetTicks) &&
+                   m_Delivery.TryDequeue(out pending))
             {
+                delivered++;
                 try
                 {
                     pending.Deliver();
