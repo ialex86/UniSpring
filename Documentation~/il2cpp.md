@@ -16,7 +16,7 @@ Android, consoles, WebGL) have not been built yet.
 
 | Area | Action |
 | --- | --- |
-| `[Transactional]`, your interceptors, `[Repository]`, `[Catalog]` | Nothing in code. Commit the generated `UniSpring.Generated.cs` files |
+| `[Transactional]`, `[Async]`, your interceptors, `[Repository]`, `[Catalog]` | Nothing in code. Commit the generated `UniSpring.Generated.cs` files |
 | Code stripping | Nothing: `link.xml` is generated and the generated proxies carry `[Preserve]` |
 | `logging.properties` on Android / WebGL | Ship it as a `Resources` text asset (below) |
 | `FileDocumentStore` | Verify threads, file access, shutdown and recovery on each target; WebGL has no writable file system for it |

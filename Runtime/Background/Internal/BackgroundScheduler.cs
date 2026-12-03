@@ -1,0 +1,780 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
+using System.Threading;
+using UniSpring.Logging;
+using Unity.Jobs;
+
+namespace UniSpring.Background.Internal
+{
+    /// <summary>What the scheduler needs from the engine; a test gives its own.</summary>
+    internal interface IBackgroundHost
+    {
+        /// <summary>Real seconds.</summary>
+        double Now { get; }
+
+        /// <summary>False for a destroyed Unity object.</summary>
+        bool IsAlive(object target);
+
+        /// <summary>False for a disabled or inactive component.</summary>
+        bool IsActive(object target);
+
+        /// <summary>The platform has threads (WebGL has none).</summary>
+        bool Threads { get; }
+
+        void FlushJobs();
+
+        void SetJobWorkers(int count);
+    }
+
+    /// <summary>
+    /// The scheduler of the background computations: one step a frame on the main thread. For every computation it
+    /// decides what the business code never sees — wait for the round in flight, apply the one that is done, or
+    /// gather and send the next. The main thread never waits for work, except when a computation is removed, when
+    /// the container stops and in inline mode.
+    /// </summary>
+    internal sealed class BackgroundScheduler :
+        IBackgroundRegistry, IBackgroundRounds, IBackgroundParallel, IBackgroundSettings, IBackgroundStats
+    {
+        private readonly IBackgroundHost m_Host;
+        private readonly BackgroundShared m_Shared;
+        private readonly WorkerPool m_Pool;
+        private readonly List<Entry> m_Entries = new List<Entry>();
+        private readonly List<Entry> m_Stepping = new List<Entry>();
+        private readonly ConditionalWeakTable<object, Entry> m_ByTarget = new ConditionalWeakTable<object, Entry>();
+        private readonly List<OnceJob> m_Once = new List<OnceJob>();
+        private readonly ForJob[] m_ForJobs;
+        private readonly int m_MainThread;
+        private BackgroundSettings m_Settings;
+        private bool m_Inline;
+        private bool m_Stopped;
+        private long m_Frame;
+        private long m_StatBusyTicks;
+        private long m_StatAt;
+
+        /// <summary>Tests: a round is applied this many steps after its start at the earliest.</summary>
+        internal int Delay;
+
+        /// <summary>Tests: no round in flight is ever done.</summary>
+        internal bool Hold;
+
+        private struct OnceJob
+        {
+            public JobHandle Jobs;
+            public Action Done;
+        }
+
+        public BackgroundScheduler(BackgroundShared shared, BackgroundSettings settings, IBackgroundHost host)
+        {
+            m_Shared = shared ?? throw new ArgumentNullException(nameof(shared));
+            m_Host = host ?? throw new ArgumentNullException(nameof(host));
+            m_Pool = shared.Pool;
+            m_MainThread = Thread.CurrentThread.ManagedThreadId;
+            m_ForJobs = new ForJob[m_Pool.Capacity];
+            for (var slot = 0; slot < m_ForJobs.Length; slot++)
+                m_ForJobs[slot] = new ForJob();
+            m_StatAt = Stopwatch.GetTimestamp();
+            Use(settings ?? new BackgroundSettings());
+        }
+
+        internal WorkerPool Pool => m_Pool;
+
+        internal bool IsInline => m_Inline;
+
+        // ------------------------------------------------------------------ registry
+
+        public IDisposable Add(object computation) => new Registration(this, AddEntry(computation, false));
+
+        /// <summary>A bean: it stays until the container stops.</summary>
+        internal void AddBean(object computation) => AddEntry(computation, true);
+
+        /// <summary>Whether the object is a computation to add (it carries the attribute).</summary>
+        internal static bool IsComputation(object target)
+            => target != null && target.GetType().IsDefined(typeof(BackgroundAttribute), true);
+
+        internal bool Has(object computation)
+        {
+            Entry entry;
+            return computation != null && m_ByTarget.TryGetValue(computation, out entry) && !entry.Gone;
+        }
+
+        private Entry AddEntry(object computation, bool bean)
+        {
+            AssertMainThread();
+            if (computation == null)
+                throw new ArgumentNullException(nameof(computation));
+            if (m_Stopped)
+                throw new InvalidOperationException("UniSpring Background: the scheduler is stopped.");
+            Entry known;
+            if (m_ByTarget.TryGetValue(computation, out known))
+            {
+                if (!known.Gone)
+                    throw new InvalidOperationException("UniSpring Background: " + known.Name + " is added already.");
+                m_ByTarget.Remove(computation);
+            }
+
+            var entry = EntryFactory.Create(computation, m_Pool.Capacity);
+            entry.Bean = bean;
+            entry.AppliedAt = m_Host.Now;
+            Override(entry);
+            m_Entries.Add(entry);
+            m_ByTarget.Add(computation, entry);
+            return entry;
+        }
+
+        public void Once(JobHandle jobs, Action done)
+        {
+            AssertMainThread();
+            if (done == null)
+                throw new ArgumentNullException(nameof(done));
+            m_Once.Add(new OnceJob { Jobs = jobs, Done = done });
+            m_Host.FlushJobs();
+        }
+
+        // ------------------------------------------------------------------ rounds
+
+        public void Discard(object computation)
+        {
+            AssertMainThread();
+            var entry = Find(computation);
+            if (!entry.InFlight)
+                return;
+            entry.DiscardRound = true;
+            entry.Cancelled = true;
+        }
+
+        public void Request(object computation)
+        {
+            AssertMainThread();
+            Find(computation).Requested = true;
+        }
+
+        public double SinceApplied(object computation)
+        {
+            AssertMainThread();
+            return Math.Max(0.0, m_Host.Now - Find(computation).AppliedAt);
+        }
+
+        public bool IsCancelled(object computation)
+        {
+            Entry entry;
+            return computation == null || !m_ByTarget.TryGetValue(computation, out entry) || entry.Cancelled;
+        }
+
+        private Entry Find(object computation)
+        {
+            Entry entry;
+            if (computation == null || !m_ByTarget.TryGetValue(computation, out entry))
+                throw new InvalidOperationException(
+                    "UniSpring Background: " + (computation != null ? computation.GetType().FullName : "null") +
+                    " is not a background computation of this scheduler.");
+            return entry;
+        }
+
+        // ------------------------------------------------------------------ the step
+
+        /// <summary>One frame, on the main thread.</summary>
+        public void Step()
+        {
+            AssertMainThread();
+            if (m_Stopped)
+                return;
+            m_Frame++;
+            var now = m_Host.Now;
+            ReportPoolFault();
+
+            var applyTicks = 0L;
+            var jobs = false;
+            m_Stepping.Clear();
+            m_Stepping.AddRange(m_Entries);
+            for (var index = 0; index < m_Stepping.Count; index++)
+                Step(m_Stepping[index], now, ref applyTicks, ref jobs);
+            m_Stepping.Clear();
+
+            StepOnce();
+            m_Shared.Deliver();
+            if (jobs)
+                m_Host.FlushJobs();
+        }
+
+        private void Step(Entry entry, double now, ref long applyTicks, ref bool jobs)
+        {
+            if (entry.Gone)
+                return;
+            if (!m_Host.IsAlive(entry.Target))
+            {
+                Drop(entry);
+                return;
+            }
+
+            try
+            {
+                if (entry.InFlight)
+                {
+                    entry.FramesInFlight++;
+                    if (!Ready(entry))
+                    {
+                        Stall(entry, now);
+                        return;
+                    }
+
+                    if (OverBudget(entry, applyTicks))
+                    {
+                        entry.Stat.Deferred++;
+                        return;
+                    }
+
+                    Finish(entry, now, ref applyTicks);
+                    if (entry.Gone)
+                        return;
+                }
+
+                if (!MayStart(entry, now) || !Start(entry, now, ref jobs))
+                    return;
+                if (m_Inline && Ready(entry))
+                    Finish(entry, now, ref applyTicks);
+            }
+            catch (Exception exception)
+            {
+                Fail(entry, exception, now);
+            }
+        }
+
+        private bool Ready(Entry entry)
+            => !Hold && entry.FramesInFlight >= Delay && entry.Poll(m_Pool);
+
+        private bool OverBudget(Entry entry, long applyTicks)
+        {
+            var budget = m_Settings.applyBudgetMs;
+            return budget > 0f && entry.Priority != BackgroundPriority.High && Ms(applyTicks) >= budget;
+        }
+
+        /// <summary>
+        /// A round may start: the pace is counted from the start of the last round and read now, so a setting
+        /// that changes it takes effect at once.
+        /// </summary>
+        private bool MayStart(Entry entry, double now)
+            => entry.Enabled && m_Host.IsActive(entry.Target) &&
+               (entry.Requested || !entry.Started || now >= entry.StartedAt + entry.Every);
+
+        /// <summary>Gathers and sends a round; false when there was nothing to work out.</summary>
+        private bool Start(Entry entry, double now, ref bool jobs)
+        {
+            entry.Cancelled = false;
+            entry.DiscardRound = false;
+            var started = Stopwatch.GetTimestamp();
+            bool gathered;
+            entry.GatherMarker.Begin();
+            try
+            {
+                gathered = entry.Gather();
+            }
+            finally
+            {
+                entry.GatherMarker.End();
+            }
+
+            Smooth(ref entry.Stat.LastGatherMs, ref entry.Stat.GatherMs, Ms(Stopwatch.GetTimestamp() - started));
+            if (!gathered)
+                return false;
+
+            if (m_Inline)
+                entry.RunInline();
+            else
+                entry.Launch(m_Pool);
+            jobs |= entry.UsesJobs;
+            entry.InFlight = true;
+            entry.Requested = false;
+            entry.StallReported = false;
+            entry.FramesInFlight = 0;
+            entry.StartedAt = now;
+            entry.StartedFrame = m_Frame;
+            entry.Started = true;
+            entry.Stat.Rounds++;
+            return true;
+        }
+
+        /// <summary>The round in flight is done: applied, unless it was discarded or its work failed.</summary>
+        private void Finish(Entry entry, double now, ref long applyTicks)
+        {
+            entry.InFlight = false;
+            Smooth(ref entry.Stat.LastComputeMs, ref entry.Stat.ComputeMs, Ms(entry.ComputeTicks));
+            var failure = entry.TakeFailure();
+            if (entry.DiscardRound || entry.Cancelled)
+            {
+                entry.DiscardRound = false;
+                entry.Cancelled = false;
+                return;
+            }
+
+            if (failure != null)
+            {
+                Fail(entry, failure, now);
+                return;
+            }
+
+            ReportElements(entry, now);
+            var started = Stopwatch.GetTimestamp();
+            entry.ApplyMarker.Begin();
+            try
+            {
+                entry.Apply();
+            }
+            finally
+            {
+                entry.ApplyMarker.End();
+                var spent = Stopwatch.GetTimestamp() - started;
+                applyTicks += spent;
+                Smooth(ref entry.Stat.LastApplyMs, ref entry.Stat.ApplyMs, Ms(spent));
+            }
+
+            entry.AppliedAt = now;
+            entry.Stat.LatencyFrames = (int)(m_Frame - entry.StartedFrame);
+        }
+
+        /// <summary>Elements that failed are counted and reported; the round is applied all the same.</summary>
+        private void ReportElements(Entry entry, double now)
+        {
+            var elements = entry as IElementFailures;
+            if (elements == null || elements.FailedCount == 0)
+                return;
+            entry.Stat.Failures += elements.FailedCount;
+            Report(entry, elements.TakeElementFailure(), now, elements.FailedCount + " of its elements failed");
+        }
+
+        private void Stall(Entry entry, double now)
+        {
+            var limit = m_Settings.stallWarnSeconds;
+            if (entry.StallReported || limit <= 0f || Hold || now - entry.StartedAt < limit)
+                return;
+            entry.StallReported = true;
+            GameLog.Warn("Background: a round of " + entry.Name + " has been in flight for more than " + limit +
+                         " s; the game goes on with its last result.");
+        }
+
+        /// <summary>A step of the computation threw: reported (not too often), then kept or stopped by its policy.</summary>
+        private void Fail(Entry entry, Exception exception, double now)
+        {
+            entry.Stat.Failures++;
+            Report(entry, exception, now, "failed");
+            if (entry.Options.OnFailure != BackgroundFailure.Stop || entry.Gone)
+                return;
+            Drop(entry);
+            if (entry.Stopped == null)
+                return;
+            try
+            {
+                entry.Stopped.OnStopped(exception);
+            }
+            catch (Exception stopping)
+            {
+                GameLog.Error("Background: " + entry.Name + ".OnStopped failed.", stopping);
+            }
+        }
+
+        private void Report(Entry entry, Exception exception, double now, string what)
+        {
+            if (now < entry.NextReport)
+            {
+                entry.Suppressed++;
+                return;
+            }
+
+            var skipped = entry.Suppressed > 0 ? " (" + entry.Suppressed + " more failures since the last report)" : "";
+            var stops = entry.Options.OnFailure == BackgroundFailure.Stop ? "; it stops" : "; it goes on with its next round";
+            entry.Suppressed = 0;
+            entry.NextReport = now + Math.Max(0f, m_Settings.failureReportSeconds);
+            GameLog.Error("Background: " + entry.Name + " " + what + stops + skipped + ".", exception);
+        }
+
+        private void ReportPoolFault()
+        {
+            var fault = m_Pool.TakeFault();
+            if (fault == null)
+                return;
+            GameLog.Error("Background: work on the pool let an exception through.", fault);
+        }
+
+        /// <summary>Removes the computation: a round in flight is waited for and not applied, then the buffers go.</summary>
+        private void Drop(Entry entry)
+        {
+            if (entry.Gone)
+                return;
+            entry.Gone = true;
+            m_Entries.Remove(entry);
+            if (!entry.InFlight)
+            {
+                Release(entry);
+                return;
+            }
+
+            entry.Cancelled = true;
+            entry.InFlight = false;
+            if (!entry.Wait(m_Pool, TimeoutMs()))
+            {
+                GameLog.Warn("Background: " + entry.Name + " was removed while a round of it was still running; " +
+                             "its buffers are left as they are.");
+                return;
+            }
+
+            entry.TakeFailure();
+            Release(entry);
+        }
+
+        private static void Release(Entry entry)
+        {
+            try
+            {
+                entry.Release();
+            }
+            catch (Exception exception)
+            {
+                GameLog.Error("Background: releasing the buffers of " + entry.Name + " failed.", exception);
+            }
+        }
+
+        private void StepOnce()
+        {
+            for (var index = m_Once.Count - 1; index >= 0; index--)
+            {
+                var once = m_Once[index];
+                if (!m_Inline && !once.Jobs.IsCompleted)
+                    continue;
+                m_Once.RemoveAt(index);
+                once.Jobs.Complete();
+                try
+                {
+                    once.Done();
+                }
+                catch (Exception exception)
+                {
+                    GameLog.Error("Background: a callback of a one-off job failed.", exception);
+                }
+            }
+        }
+
+        // ------------------------------------------------------------------ the parallel loop
+
+        public int Slots => m_Pool.Capacity;
+
+        public void For(int count, int chunk, Action<int, int> body)
+        {
+            if (body == null)
+                throw new ArgumentNullException(nameof(body));
+            if (count <= 0)
+                return;
+            var slot = m_Pool.CurrentSlot;
+            if (slot < 0)
+            {
+                ForHere(count, body);
+                return;
+            }
+
+            var job = m_ForJobs[slot];
+            // A loop inside a loop on the same thread: a job of its own.
+            if (job.InUse)
+                job = new ForJob();
+            job.InUse = true;
+            Exception failure;
+            try
+            {
+                job.Set(body);
+                job.Arm(count, chunk);
+                // High: the helpers are wanted now, the caller is already working.
+                job.Launch(m_Pool, BackgroundPriority.High, Math.Min(job.Chunks, m_Pool.Workers) - 1);
+                job.Drain(slot);
+                job.Wait(m_Pool, -1);
+            }
+            finally
+            {
+                failure = job.TakeFailure();
+                job.InUse = false;
+            }
+
+            if (failure != null)
+                ExceptionDispatchInfo.Capture(failure).Throw();
+        }
+
+        /// <summary>Not on a pool thread: inline mode works here; anywhere else it is a mistake.</summary>
+        private void ForHere(int count, Action<int, int> body)
+        {
+            if (!m_Inline)
+                throw new InvalidOperationException(
+                    "UniSpring Background: IBackgroundParallel.For is for a Compute running on the pool; it was " +
+                    "called from another thread.");
+            for (var index = 0; index < count; index++)
+                body(index, 0);
+        }
+
+        // ------------------------------------------------------------------ settings
+
+        public BackgroundSettings Current => m_Settings.Clone();
+
+        public void Apply(BackgroundSettings settings)
+        {
+            AssertMainThread();
+            if (settings == null)
+                throw new ArgumentNullException(nameof(settings));
+            Use(settings);
+        }
+
+        private void Use(BackgroundSettings settings)
+        {
+            var next = settings.Clone();
+            next.overrides = next.overrides ?? new BackgroundOverride[0];
+            var inline = next.Inline || !m_Host.Threads;
+            if (inline && !next.Inline)
+                GameLog.Info("Background: this platform has no threads; the computations run inline.");
+            // To inline: the rounds on the pool are waited for here and applied by the next step.
+            if (inline && !m_Inline)
+                WaitAll(TimeoutMs(next));
+            m_Settings = next;
+            m_Inline = inline;
+            m_Shared.Inline = inline;
+            m_Pool.Configure(next.workers, ThreadPriorityOf(next.threadPriority), next.lowEvery);
+            if (next.jobWorkers >= 0)
+                m_Host.SetJobWorkers(next.jobWorkers);
+            for (var index = 0; index < m_Entries.Count; index++)
+                Override(m_Entries[index]);
+        }
+
+        private static ThreadPriority ThreadPriorityOf(string name)
+        {
+            ThreadPriority priority;
+            if (!string.IsNullOrEmpty(name) && Enum.TryParse(name, true, out priority))
+                return priority;
+            if (!string.IsNullOrEmpty(name))
+                GameLog.Warn("Background: unknown threadPriority '" + name + "'; BelowNormal is used.");
+            return ThreadPriority.BelowNormal;
+        }
+
+        /// <summary>The entry's part of the settings' overrides (by its name); its own values when there is none.</summary>
+        private void Override(Entry entry)
+        {
+            entry.Enabled = true;
+            entry.EveryOverride = -1f;
+            entry.PriorityOverride = -1;
+            var overrides = m_Settings.overrides;
+            for (var index = 0; index < overrides.Length; index++)
+            {
+                var item = overrides[index];
+                if (item == null || !string.Equals(item.name, entry.Name, StringComparison.Ordinal))
+                    continue;
+                entry.Enabled = item.enabled;
+                entry.EveryOverride = item.every;
+                BackgroundPriority priority;
+                if (!string.IsNullOrEmpty(item.priority) && Enum.TryParse(item.priority, true, out priority))
+                    entry.PriorityOverride = (int)priority;
+            }
+
+            entry.Stat.Enabled = entry.Enabled;
+        }
+
+        private int TimeoutMs() => TimeoutMs(m_Settings);
+
+        private static int TimeoutMs(BackgroundSettings settings)
+            => (int)(Math.Max(0f, settings != null ? settings.shutdownTimeoutSeconds : 5f) * 1000f);
+
+        // ------------------------------------------------------------------ statistics
+
+        public int Count => m_Entries.Count;
+
+        public BackgroundStat Get(int index) => Stat(m_Entries[index]);
+
+        public bool TryGet(string name, out BackgroundStat stat)
+        {
+            for (var index = 0; index < m_Entries.Count; index++)
+            {
+                if (!string.Equals(m_Entries[index].Name, name, StringComparison.Ordinal))
+                    continue;
+                stat = Stat(m_Entries[index]);
+                return true;
+            }
+
+            stat = default(BackgroundStat);
+            return false;
+        }
+
+        private BackgroundStat Stat(Entry entry)
+        {
+            var stat = entry.Stat;
+            stat.InFlight = entry.InFlight;
+            stat.Enabled = entry.Enabled;
+            stat.SinceAppliedSeconds = Math.Max(0.0, m_Host.Now - entry.AppliedAt);
+            return stat;
+        }
+
+        BackgroundPoolStat IBackgroundStats.Pool
+        {
+            get
+            {
+                var now = Stopwatch.GetTimestamp();
+                var busy = m_Pool.BusyTicks;
+                var workers = m_Pool.Workers;
+                var wall = (now - m_StatAt) * (long)Math.Max(1, workers);
+                var share = wall > 0 ? (float)(busy - m_StatBusyTicks) / wall : 0f;
+                m_StatAt = now;
+                m_StatBusyTicks = busy;
+                return new BackgroundPoolStat
+                {
+                    Workers = workers,
+                    Threads = m_Pool.Threads,
+                    Busy = m_Pool.Busy,
+                    QueuedHigh = m_Pool.Queued(BackgroundPriority.High),
+                    QueuedNormal = m_Pool.Queued(BackgroundPriority.Normal),
+                    QueuedLow = m_Pool.Queued(BackgroundPriority.Low),
+                    BusyShare = share < 0f ? 0f : (share > 1f ? 1f : share),
+                    Inline = m_Inline
+                };
+            }
+        }
+
+        private static float Ms(long ticks) => (float)(ticks * 1000.0 / Stopwatch.Frequency);
+
+        private static void Smooth(ref float last, ref float average, float value)
+        {
+            last = value;
+            average = average <= 0f ? value : average + (value - average) * 0.1f;
+        }
+
+        // ------------------------------------------------------------------ the end
+
+        /// <summary>
+        /// The container stops: every round is cancelled and waited for (one timeout for all), nothing is applied,
+        /// the buffers go and the pool's threads end.
+        /// </summary>
+        public void Stop()
+        {
+            if (m_Stopped)
+                return;
+            m_Stopped = true;
+            for (var index = 0; index < m_Entries.Count; index++)
+                m_Entries[index].Cancelled = true;
+            var late = WaitAll(TimeoutMs());
+            if (late != null)
+                GameLog.Warn("Background: still working when the container stopped: " + late + ".");
+            for (var index = 0; index < m_Entries.Count; index++)
+            {
+                var entry = m_Entries[index];
+                entry.Gone = true;
+                if (!entry.InFlight)
+                    Release(entry);
+            }
+
+            m_Entries.Clear();
+            for (var index = 0; index < m_Once.Count; index++)
+                m_Once[index].Jobs.Complete();
+            m_Once.Clear();
+            if (!m_Pool.Stop(TimeoutMs()))
+                GameLog.Warn("Background: a pool thread was still working when the pool stopped.");
+        }
+
+        /// <summary>Waits for every round in flight; the names of those that did not end in time, or null.</summary>
+        private string WaitAll(int timeoutMs)
+        {
+            var watch = Stopwatch.StartNew();
+            string late = null;
+            for (var index = 0; index < m_Entries.Count; index++)
+            {
+                var entry = m_Entries[index];
+                if (!entry.InFlight)
+                    continue;
+                var left = Math.Max(0, timeoutMs - (int)watch.ElapsedMilliseconds);
+                if (entry.Wait(m_Pool, left))
+                {
+                    // Stopping: the round is over and never applied. Otherwise it stays in flight for the next step.
+                    entry.InFlight = !m_Stopped;
+                    continue;
+                }
+
+                late = late == null ? entry.Name : late + ", " + entry.Name;
+            }
+
+            return late;
+        }
+
+        private void Remove(Entry entry)
+        {
+            AssertMainThread();
+            if (entry.Bean)
+                return;
+            Drop(entry);
+        }
+
+        private void AssertMainThread()
+        {
+            if (Thread.CurrentThread.ManagedThreadId == m_MainThread)
+                return;
+            throw new InvalidOperationException(
+                "UniSpring Background: the scheduler is used on the thread it was made on (the main thread).");
+        }
+
+        private sealed class Registration : IDisposable
+        {
+            private BackgroundScheduler m_Owner;
+            private readonly Entry m_Entry;
+
+            public Registration(BackgroundScheduler owner, Entry entry)
+            {
+                m_Owner = owner;
+                m_Entry = entry;
+            }
+
+            public void Dispose()
+            {
+                var owner = m_Owner;
+                m_Owner = null;
+                if (owner != null)
+                    owner.Remove(m_Entry);
+            }
+        }
+    }
+
+    /// <summary>Makes the entry of a computation from the interface it implements.</summary>
+    internal static class EntryFactory
+    {
+        public static Entry Create(object computation, int slots)
+        {
+            var type = computation.GetType();
+            var options = (BackgroundAttribute)Attribute.GetCustomAttribute(type, typeof(BackgroundAttribute), true);
+            if (options == null)
+                throw new InvalidOperationException(
+                    "UniSpring Background: " + type.FullName + " has no [Background] attribute.");
+
+            Type simple = null;
+            Type each = null;
+            var forms = computation is IBackgroundJob ? 1 : 0;
+            foreach (var contract in type.GetInterfaces())
+            {
+                if (!contract.IsGenericType)
+                    continue;
+                var definition = contract.GetGenericTypeDefinition();
+                if (definition == typeof(IBackground<,>))
+                {
+                    simple = contract;
+                    forms++;
+                }
+                else if (definition == typeof(IBackgroundEach<,,>))
+                {
+                    each = contract;
+                    forms++;
+                }
+            }
+
+            if (forms != 1)
+                throw new InvalidOperationException(
+                    "UniSpring Background: " + type.FullName + " must implement exactly one of IBackground<,>, " +
+                    "IBackgroundEach<,,> and IBackgroundJob (it implements " + forms + ").");
+
+            if (simple != null)
+                return (Entry)Activator.CreateInstance(
+                    typeof(SimpleEntry<,>).MakeGenericType(simple.GetGenericArguments()), computation, options);
+            if (each != null)
+                return (Entry)Activator.CreateInstance(
+                    typeof(EachEntry<,,>).MakeGenericType(each.GetGenericArguments()), computation, options, slots);
+            return new JobEntry(computation, options);
+        }
+    }
+}

@@ -12,6 +12,7 @@ UniSpring is a Spring-inspired application framework for Unity. Start with the t
 
 - [Dependency injection](dependency-injection.md)
 - [Lifecycle, events and ticks](lifecycle-events-ticks.md): start and stop hooks, events, the frame loop, profiles
+- [Background computations](background.md): rounds off the main thread, the shared pool and its settings, `[Async]`
 - [Transactions](transactions.md)
 - [Data](data.md): repositories, catalogs, settings, mappers, validators and migrations
 - [Worked example: a minimal transaction store](transaction-store-example.md)
@@ -26,7 +27,7 @@ Add the package to `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.4.0"
+    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.5.0"
   }
 }
 ```
@@ -39,11 +40,14 @@ Add the package to `Packages/manifest.json`:
 | `UniSpring.Transactions` | `[Transactional]` advice and the `ITransactionManager` port |
 | `UniSpring.Data` | Repositories, catalogs, typed settings, mapping, validation, migrations, file and memory stores |
 | `UniSpring.Logging` | `GameLog` facade, configuration, Unity sink |
+| `UniSpring.Background` | `[Background]` computations, the thread pool and its settings, `[Async]` |
+| `UniSpring.Background.Testing` | `BackgroundTestHarness` for unit tests (compiled with `UNITY_INCLUDE_TESTS`) |
 | `UniSpring.Logging.Editor` | Editor bootstrap for edit-mode tools |
 
 `UniSpring.Transactions` references `UniSpring.DependencyInjection`, and
-`UniSpring.Logging` references `UniSpring.DependencyInjection`; the dependency
-direction is one-way.
+`UniSpring.Logging` references `UniSpring.DependencyInjection`;
+`UniSpring.Background` references the container, logging and data (its settings
+are a `[ConfigurationProperties]` class). The dependency direction is one-way.
 
 ## Minimal setup
 

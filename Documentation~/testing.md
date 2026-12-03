@@ -27,7 +27,7 @@ A service built with `new` has no advice; use `data.Transactions.Run(..., rollba
 - Verify catalog loading at first resolution, validation, duplicate mapper configuration and settings defaults/required values. Use a test `IResourceSource` rather than importing game assets for every unit test.
 - In Play Mode run at least two sessions with domain reload enabled and disabled. Verify one tick per expected phase, subscriptions disposed, scene scope lifetime, no duplicate runner after reinstall, and store shutdown. Verify fixed ticks using actual physics cadence, not a frame-count assumption.
 
-Use a fresh test root per test. When fault injection is needed, use the package's test seams or controlled filesystem fixtures. Do not run destructive tests against a real save directory. Ensure all threads and contexts are disposed in cleanup even when assertions fail.
+Background computations are tested with `BackgroundTestHarness` (`UniSpring.Background.Testing`): inline by default, with `Delay` and `Hold` for a pool that is late or silent; see [background computations](background.md#testing). Use a fresh test root per test. When fault injection is needed, use the package's test seams or controlled filesystem fixtures. Do not run destructive tests against a real save directory. Ensure all threads and contexts are disposed in cleanup even when assertions fail.
 
 ## Running the package tests
 

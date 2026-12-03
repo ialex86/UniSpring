@@ -68,6 +68,13 @@ namespace UniSpring.DependencyInjection
         /// <summary>Root only: set when warm-up begins (see <see cref="AdviseRegistered"/>).</summary>
         private bool m_WarmUpStarted;
 
+        /// <summary>Root only: every lifecycle bean is started (see <see cref="NotifyAutowired"/>).</summary>
+        private bool m_LifecycleStarted;
+        private IAutowireListener[] m_AutowireListeners;
+
+        /// <summary>Root only: objects injected before the lifecycle beans were started, to announce after.</summary>
+        private List<object> m_AutowiredEarly;
+
         /// <summary>Root only: beans made by <see cref="IContractProvider"/>s, by contract.</summary>
         private readonly Dictionary<Type, object> m_Provided = new Dictionary<Type, object>();
         private IContractProvider[] m_Providers;
@@ -427,6 +434,36 @@ namespace UniSpring.DependencyInjection
             AssertOwningThread();
             ThrowIfDisposed();
             m_BeanFactory.Autowire(target);
+            RootContext().NotifyAutowired(target);
+        }
+
+        /// <summary>
+        /// Root only: tells the <see cref="IAutowireListener"/> beans about an object that was just injected. An
+        /// object injected while the container still warms up or starts its beans is announced once it runs.
+        /// </summary>
+        private void NotifyAutowired(object target)
+        {
+            if (m_Disposing)
+                return;
+            if (!m_LifecycleStarted)
+            {
+                if (m_AutowiredEarly == null)
+                    m_AutowiredEarly = new List<object>();
+                m_AutowiredEarly.Add(target);
+                return;
+            }
+
+            if (m_AutowireListeners == null)
+            {
+                var beans = GetAllInScope(typeof(IAutowireListener));
+                var listeners = new IAutowireListener[beans.Count];
+                for (var index = 0; index < beans.Count; index++)
+                    listeners[index] = (IAutowireListener)beans[index];
+                m_AutowireListeners = listeners;
+            }
+
+            for (var index = 0; index < m_AutowireListeners.Length; index++)
+                m_AutowireListeners[index].Autowired(target);
         }
 
         public void Dispose()
@@ -498,6 +535,14 @@ namespace UniSpring.DependencyInjection
                 bean.Start();
                 m_Started.Add(bean);
             }
+
+            m_LifecycleStarted = true;
+            var early = m_AutowiredEarly;
+            m_AutowiredEarly = null;
+            if (early == null)
+                return;
+            for (var index = 0; index < early.Count; index++)
+                NotifyAutowired(early[index]);
         }
 
         /// <summary>Stops the started lifecycle beans in reverse order; the first failure is returned, not thrown.</summary>

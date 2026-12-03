@@ -1,0 +1,26 @@
+{
+    "name": "UniSpring.Background.Tests",
+    "rootNamespace": "UniSpring.Background.Tests",
+    "references": [
+        "UniSpring.Background",
+        "UniSpring.Background.Testing",
+        "UniSpring.DependencyInjection",
+        "UniSpring.Logging",
+        "UniSpring.Data",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

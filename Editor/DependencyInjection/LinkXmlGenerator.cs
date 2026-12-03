@@ -17,6 +17,7 @@ namespace UniSpring.DependencyInjection.Editor
     /// mappers and validators, the events of listeners): serializers and query methods read their members;</item>
     /// <item>the stored types of <c>[Repository]</c> and <c>[Catalog]</c> interfaces, and
     /// <c>[ConfigurationProperties]</c> classes;</item>
+    /// <item><c>[Background]</c> computations that are not beans, with their buffer and worker types;</item>
     /// <item>the generated IL2CPP proxies.</item>
     /// </list>
     /// The same rules as the container's own scan are used (<see cref="ComponentAssemblies"/>,
@@ -29,6 +30,7 @@ namespace UniSpring.DependencyInjection.Editor
 
         private static readonly string[] DataContracts = { "UniSpring.Data.RepositoryAttribute", "UniSpring.Data.CatalogAttribute" };
         private const string ConfigurationProperties = "UniSpring.Data.ConfigurationPropertiesAttribute";
+        private const string Background = "UniSpring.Background.BackgroundAttribute";
 
         public static string Generate()
         {
@@ -91,6 +93,15 @@ namespace UniSpring.DependencyInjection.Editor
                 }
 
                 if (type.IsInterface && HasAttribute(type, DataContracts))
+                {
+                    Keep(type, kept);
+                    foreach (var face in type.GetInterfaces().Where(face => face.IsGenericType))
+                        KeepArguments(face, kept);
+                    return;
+                }
+
+                // A background computation that is not a bean (a MonoBehaviour): its buffers are made by reflection.
+                if (HasAttribute(type, Background))
                 {
                     Keep(type, kept);
                     foreach (var face in type.GetInterfaces().Where(face => face.IsGenericType))

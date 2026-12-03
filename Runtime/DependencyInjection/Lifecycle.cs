@@ -18,6 +18,19 @@ namespace UniSpring.DependencyInjection
     }
 
     /// <summary>
+    /// An application bean that is told about every object the container injects from outside
+    /// (<see cref="ApplicationContext.Autowire"/>: an <see cref="AutowiredMonoBehaviour"/> in its Awake, a plain
+    /// object a caller hands over), after its members are set. For infrastructure that takes part of such objects
+    /// in by what they are (the background computations do). Called on the container's thread; an object injected
+    /// while the container still starts is announced right after its lifecycle beans have started. An exception
+    /// reaches whoever asked for the injection (or fails the start).
+    /// </summary>
+    public interface IAutowireListener
+    {
+        void Autowired(object target);
+    }
+
+    /// <summary>
     /// Registers the bean only while one of the profiles is active, as Spring's <c>@Profile</c>. A name with a
     /// leading <c>!</c> matches when that profile is not active. The default profiles are <c>Editor</c> or
     /// <c>Player</c>, plus <c>Development</c> in a development build, plus the comma-separated names of the

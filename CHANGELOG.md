@@ -4,6 +4,37 @@ All notable changes to this package are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.5.0] - 2026-12-03
+
+### Added
+
+- Background computations (`UniSpring.Background`): a class with
+  `[Background]` and one of `IBackground<TInput, TOutput>`,
+  `IBackgroundEach<TInput, TOutput, TWorker>` or `IBackgroundJob` is run in
+  rounds — gathered on the main thread, computed on one shared pool of threads
+  (or as Unity jobs), applied on a later frame. Application beans are found by
+  the container; an `AutowiredMonoBehaviour` joins when it is injected and
+  leaves when it is destroyed; `IBackgroundRegistry` adds anything else. The
+  scheduler steps first in the Update phase and never waits for a round.
+- One pool for all of it, with three priorities, and one settings object
+  (`BackgroundSettings`, `Resources/UniSpring/Background`): threads, their
+  priority, inline mode, Unity's job workers, the apply budget of a frame,
+  failure reports, per-computation overrides. `IBackgroundSettings` changes
+  them while the game runs.
+- `[Async]` and `Pending<T>`: a bean method whose body runs once on the pool;
+  `Then` / `Catch` are called on the main thread.
+- `IBackgroundRounds` (discard, request, time since the last apply, cancelled),
+  `IBackgroundParallel.For` for a compute in several passes, `IBackgroundStats`
+  and profiler markers per computation, failure policies (`Keep`, `Stop` with
+  `IBackgroundStopped`), `IBackgroundReleased` to free what the rounds used
+  once no work of a computation runs any more.
+- `UniSpring.Background.Testing`: `BackgroundTestHarness`, the scheduler
+  without a container or a player loop, for unit tests.
+- `IAutowireListener`: an application bean told about every object injected
+  through `ApplicationContext.Autowire`.
+- `link.xml` also keeps `[Background]` computations that are not beans and
+  their buffer types.
+
 ## [0.4.0] - 2026-11-24
 
 ### Fixed

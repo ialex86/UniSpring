@@ -144,7 +144,9 @@ internal sealed class GangService : IGangs, ITickable
   when it goes; it ticks after the beans. Each registration removes only
   itself (by reference, not `Equals`), and never a bean; an object is ticked
   once however often it is added. Use ticks for frame-level orchestration, not
-  large synchronous repository queries.
+  large synchronous repository queries. Work that costs time for every object
+  it visits does not belong in a tick: make it a
+  [background computation](background.md).
 - The entries are inserted into the current player loop at the end of each
   phase. A tool that calls `PlayerLoop.SetPlayerLoop` with a loop built before
   the container started removes them; build such a loop from

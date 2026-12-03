@@ -8,7 +8,7 @@ This project starts from an opinionated premise: when it comes to declarative ap
 
 Spring is much more than a DI container. It gives developers a consistent way to structure applications, declare components, compose dependencies, extend behavior and handle cross-cutting concerns. UniSpring brings a small, deliberately selected part of that experience to Unity. It is designed first and foremost for developers who are already comfortable writing Java applications with Spring and want a familiar programming model in C#.
 
-UniSpring is not a port of Spring, a replacement for the Unity engine, or a claim of performance superiority over other DI containers. Its focus is application architecture and developer experience, not rendering, ECS or hot-path optimization.
+UniSpring is not a port of Spring, a replacement for the Unity engine, or a claim of performance superiority over other DI containers. Its focus is application architecture and developer experience, not rendering or ECS. It does give regular computations one managed place off the main thread ([background computations](Documentation~/background.md)); making the computation itself fast stays yours.
 
 ## AI slop, with architectural guardrails
 
@@ -45,6 +45,9 @@ Application architecture for Unity: dependency injection, lifecycle, events, gam
 - `GameLog` facade with per-source levels, lazy messages, exception entries and
   pluggable sinks.
 - Multiple `ILogSink` implementations with per-source routing.
+- Background computations: `[Background]` rounds (gather on the main thread, compute on one shared
+  pool of threads, apply on a later frame) with per-element and Unity-job forms, `[Async]` one-off
+  work, and one settings object for the pool.
 - Optional `logging.properties` configuration.
 
 Requires Unity 6 (`6000.0` or newer). No third-party dependencies.
@@ -63,7 +66,7 @@ Add the package to `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.4.0"
+    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.5.0"
   }
 }
 ```
@@ -126,6 +129,7 @@ This comparison concerns the standard APIs, without custom scanners, third-party
 | Module-boundary enforcement | Custom / asmdef | Custom | Custom | Optional `ModuleBoundaryOptions` |
 | Start/stop lifecycle | Unity callbacks / custom | Generic Host (separate from DI) | Entry points | `ILifecycle` |
 | Game-loop callbacks | MonoBehaviour | Not part of DI | Tick entry points | `ITickable`, `ILateTickable`, `IFixedTickable` |
+| Computation off the main thread | Custom threads / jobs | Tasks, separate from DI | Custom | `[Background]` rounds and `[Async]` on one configurable pool |
 | Application events | Custom / UnityEvent | Not part of DI | Custom / separate package | `IEventPublisher`, `IEventListener<T>` |
 | After-commit events | Custom | Not part of DI | Custom | `[AfterCommit]` (logical commit) |
 | Component profiles | Custom | Conditional registrations | Conditional registrations | `[Profile]`, `ContextOptions` |
