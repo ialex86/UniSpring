@@ -14,7 +14,7 @@ using UnityEngine;
 
 namespace UniSpringBench
 {
-    /// <summary>Identical editor-host workload on v0.5.1 and the working tree. Not a functional test.</summary>
+    /// <summary>Identical editor-host workload on v0.6.0 and the working tree. Not a functional test.</summary>
     public static class BenchmarkRunner
     {
         private sealed class Input { public long Started; }
@@ -333,6 +333,19 @@ namespace UniSpringBench
                     for (var index = 0; index < pending.Length; index++) pending[index] = service.Get(index);
                 }));
                 GC.KeepAlive(pending);
+            }
+            if (Only("keyed_subscriptions"))
+            using (var subscriptions = new KeyedSubscriptions<int, int>())
+            using (var scope = new SubscriptionScope())
+            {
+                var delivered = 0;
+                for (var listener = 0; listener < 8; listener++) scope.Add(subscriptions.Subscribe(1, _ => delivered++));
+                subscriptions.Publish(1, 0);
+                report.measurements.Add(Measure("keyed_subscriptions_publish_100000", 0, 100000, () =>
+                {
+                    for (var index = 0; index < 100000; index++) subscriptions.Publish(1, index);
+                }));
+                if (delivered != 800008) throw new InvalidOperationException("Subscription benchmark lost a delivery.");
             }
             var json = JsonUtility.ToJson(report, true);
             File.WriteAllText(Environment.GetEnvironmentVariable("UNISPRING_BENCH_OUTPUT"), json);

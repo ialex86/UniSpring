@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Alternate v0.5.1 and working on one CPU/backend, with separate reusable Unity host projects.
+# Alternate v0.6.0 and working on one CPU/backend, with separate reusable Unity host projects.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BASELINE="${1:?baseline package path}"

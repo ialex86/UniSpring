@@ -17,21 +17,16 @@ namespace UniSpring.Transactions
     /// creation, because their work would outlive the transaction.
     /// </para>
     /// <para>
-    /// By default the transaction commits when the call ends, also when the
-    /// method throws: modules change their in-memory state as they go, so
-    /// there is usually nothing left to roll back. Set
-    /// <see cref="RollbackOnError"/> for a manager that can discard its
-    /// changes.
+    /// By default a failure or cancellation rolls back the transaction. An application that deliberately
+    /// persists partial changes on failure must explicitly select RollbackOnError = false.
     /// </para>
     /// </summary>
     [AttributeUsage(AttributeTargets.Method, Inherited = true, AllowMultiple = false)]
     public sealed class TransactionalAttribute : Attribute
     {
         /// <summary>
-        /// When true, a method that throws rolls the transaction back instead
-        /// of committing it. The exception still reaches the caller. False by
-        /// default, matching a store that cannot undo in-memory changes.
+        /// When true (default), a failure or cancellation rolls back. False explicitly commits on failure.
         /// </summary>
-        public bool RollbackOnError { get; set; }
+        public bool RollbackOnError { get; set; } = true;
     }
 }

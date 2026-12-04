@@ -24,6 +24,9 @@ namespace UniSpring.Background
 
         /// <summary>Use a method-specific FIFO if no explicit Queue is given.</summary>
         public bool Sequential { get; set; }
+
+        /// <summary>Replace an older waiting request with an equal key, without crossing a FIFO boundary.</summary>
+        public string LatestBy { get; set; }
     }
 
     /// <summary>The ways to make a <see cref="Pending{T}"/> that is already through: what an [Async] method returns.</summary>
@@ -53,6 +56,8 @@ namespace UniSpring.Background
         internal abstract void Deliver();
 
         internal abstract void CancelForStop();
+
+        internal virtual void Reject(Exception error) => CancelForStop();
     }
 
     /// <summary>
@@ -211,7 +216,10 @@ namespace UniSpring.Background
             }
             inner?.Detach(this);
             if (m_Shared != null)
+            {
                 m_Shared.Finished(this);
+                m_Shared.DiscardSerial(this);
+            }
             if (followers != null)
                 PublishFollowers(followers, null, new OperationCanceledException(
                     "UniSpring Background: the inner result was discarded."), false);
@@ -225,6 +233,8 @@ namespace UniSpring.Background
         }
 
         internal void Complete(T value) => Finish(value, null);
+
+        internal override void Reject(Exception error) => Fail(error);
 
         internal void Fail(Exception failure) => Finish(null, failure ?? new InvalidOperationException(
             "UniSpring Background: a failed result must have an exception."));

@@ -7,3 +7,4 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("UniSpring.Transactions.Tests")]
 [assembly: InternalsVisibleTo("UniSpring.Background")]
 [assembly: InternalsVisibleTo("UniSpring.Background.Tests")]
+[assembly: InternalsVisibleTo("UniSpring.Transactions")]

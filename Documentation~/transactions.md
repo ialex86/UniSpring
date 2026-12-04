@@ -57,12 +57,10 @@ Rules, as with the other AOP advice:
 
 ## Commit and rollback
 
-The default is **commit when the call ends**, including when the method throws.
-This differs from Spring’s usual default rollback on unchecked exceptions.
-Modules usually change their in-memory state as they go, so there is nothing
-left to roll back.
-
-For a store that can discard its changes:
+The default is **commit on success, rollback on failure or cancellation**.
+All transaction entry points use the same policy. Rollback only undoes changes the
+store can discard, not arbitrary Unity or in-memory effects. Choose partial commit
+on failure explicitly when the use case requires it.
 
 ```csharp
 [Transactional(RollbackOnError = true)]
@@ -156,6 +154,6 @@ automatically. If you build a container from an explicit assembly list, add
 | `ITransaction.Commit()` | Hand the held changes over as one step |
 | `ITransaction.Rollback()` | Discard the held changes |
 | `ITransaction.Dispose()` | Release the transaction; does not commit |
-| `TransactionalAttribute.RollbackOnError` | Roll back instead of committing on a throw |
+| `TransactionalAttribute.RollbackOnError` | True by default; false explicitly commits on a throw |
 
 See [execution infrastructure](execution.md#explicit-transaction-lifecycle) for `BeginScope` and `AfterRollback`.

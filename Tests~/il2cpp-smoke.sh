@@ -19,6 +19,7 @@ fi
 
 HOST="${UNISPRING_SMOKE_HOST:-$PACKAGE_ROOT/.ci/Il2CppSmoke}"
 rm -rf "$HOST"
+mkdir -p "$(dirname "$HOST")"
 cp -R "$PACKAGE_ROOT/Tests~/UnityProject" "$HOST"
 mkdir -p "$HOST/Assets/Shop"
 cp -R "$PACKAGE_ROOT/Samples~/PersistentShop/Runtime" "$HOST/Assets/Shop/Runtime"

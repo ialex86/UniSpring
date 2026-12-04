@@ -13,7 +13,7 @@ Start with the full exception including inner exceptions and the DI resolution p
 | Null injected MonoBehaviour field | Inherit AutowiredMonoBehaviour, do not hide Awake, use OnDependenciesInjected |
 | Strategy key missing/duplicate | Verify each strategy's Keys, profile, assembly and registration before registry construction |
 | Transaction not applied | Resolve through an interface, avoid self-invocation, verify backend and manager |
-| Unexpected commit after throw | Set RollbackOnError or rollbackOnError: true; default commits |
+| Unexpected commit after throw | Check for explicit RollbackOnError/rollbackOnError: false, or a store that cannot undo its writes |
 | Outer commit throws after handled inner error | Joined inner rollback made the transaction rollback-only |
 | Event received after logical commit but not yet on disk | Background writer is separate; inspect WaitForDisk and LostChanges |
 | Scene listener still called / tick duplicated | Dispose subscription/Add tokens when the owner goes |

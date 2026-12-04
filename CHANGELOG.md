@@ -4,6 +4,40 @@ All notable changes to this package are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.6.1] - 2026-12-04
+
+### Fixed
+- Preserve Task status and all fault exceptions across AOP adapters.
+- Detect recursive lock acquisition and recursive SingleFlight calls.
+- Harden cancellation, queue admission and container shutdown.
+- Fix IL2CPP smoke project directory creation.
+
+### Added
+- Composite synchronization and SingleFlight keys.
+- Lock acquisition timeouts and concurrency diagnostics.
+- Independent SingleFlight consumer cancellation.
+- Background queue capacity, backpressure and overflow policies.
+- Latest-operation coalescing for background queues.
+- Main-thread execution diagnostics and explicit queue dispatch.
+- Editor and AOT validation of execution attributes.
+- Regression tests and performance benchmarks.
+
+### Changed
+- Transactions now roll back on error by default.
+- SingleFlight separates consumer cancellation from producer lifetime.
+- KeyedSubscriptions uses copy-on-write subscriber snapshots.
+
+### Performance
+KeyedSubscriptions benchmark, 100,000 publications, Unity Editor Mono:
+
+- Execution time: 25.83 ms -> 10.62 ms (2.43x faster).
+- Allocations: 9,603,330 -> 1,120 bytes (99.988% reduction).
+
+### Verification
+- Unity 6000.6.6f1.
+- EditMode: 359 passed, 0 failed, 1 skipped.
+- IL2CPP high-stripping smoke: 37/37 passed.
+
 ## [0.6.0] - 2026-12-04
 
 ### Added

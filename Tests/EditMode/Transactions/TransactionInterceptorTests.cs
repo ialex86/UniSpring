@@ -10,7 +10,7 @@ namespace UniSpring.Transactions.Tests
     /// <summary>
     /// The transaction advice: a transaction around an advised call (and
     /// around its task for an async method), committed when the call ends and
-    /// rolled back only when the method asks for it.
+    /// rolled back on failure unless the method explicitly opts out.
     /// </summary>
     [TestFixture]
     public sealed class TransactionInterceptorTests
@@ -45,7 +45,7 @@ namespace UniSpring.Transactions.Tests
         }
 
         [Test]
-        public void An_Exception_Still_Commits_By_Default_And_Reaches_The_Caller()
+        public void An_Exception_Rolls_Back_By_Default_And_Reaches_The_Caller()
         {
             var context = ApplicationContext.BuildFromTypes(Beans);
             var manager = context.Get<RecordingTransactionManager>();
@@ -53,7 +53,7 @@ namespace UniSpring.Transactions.Tests
             var error = Assert.Throws<InvalidOperationException>(
                 () => context.Get<IOrderService>().Throws());
             StringAssert.Contains("thrown by the bean", error.Message);
-            Assert.AreEqual(new[] { "begin", "commit", "dispose" }, manager.Events.ToArray());
+            Assert.AreEqual(new[] { "begin", "rollback", "dispose" }, manager.Events.ToArray());
             context.Dispose();
         }
 
@@ -134,14 +134,14 @@ namespace UniSpring.Transactions.Tests
         }
 
         [Test]
-        public void An_Async_Exception_Still_Commits_By_Default()
+        public void An_Async_Exception_Rolls_Back_By_Default()
         {
             var context = ApplicationContext.BuildFromTypes(Beans);
             var manager = context.Get<RecordingTransactionManager>();
 
             var running = context.Get<IOrderService>().ThrowsAfterAsync(Task.CompletedTask);
             Assert.ThrowsAsync<InvalidOperationException>(async () => await running);
-            Assert.AreEqual(new[] { "begin", "commit", "dispose" }, manager.Events.ToArray());
+            Assert.AreEqual(new[] { "begin", "rollback", "dispose" }, manager.Events.ToArray());
             context.Dispose();
         }
 
@@ -169,16 +169,16 @@ namespace UniSpring.Transactions.Tests
         }
 
         [Test]
-        public void Run_Commits_On_A_Throw_By_Default_And_Rolls_Back_On_Request()
+        public void Run_Rolls_Back_By_Default_And_Commits_Only_On_Explicit_Request()
         {
             var committing = new RecordingTransactionManager();
             Assert.Throws<InvalidOperationException>(
-                () => committing.Run(() => throw new InvalidOperationException("thrown by the work")));
+                () => committing.Run(() => throw new InvalidOperationException("thrown by the work"), rollbackOnError: false));
             Assert.AreEqual(new[] { "begin", "commit", "dispose" }, committing.Events.ToArray());
 
             var rollingBack = new RecordingTransactionManager();
             Assert.Throws<InvalidOperationException>(
-                () => rollingBack.Run(() => throw new InvalidOperationException("thrown by the work"), true));
+                () => rollingBack.Run(() => throw new InvalidOperationException("thrown by the work")));
             Assert.AreEqual(new[] { "begin", "rollback", "dispose" }, rollingBack.Events.ToArray());
         }
 
@@ -216,7 +216,7 @@ namespace UniSpring.Transactions.Tests
             var manager = new FailingCommitManager();
 
             var error = Assert.Throws<ArgumentException>(
-                () => manager.Run(() => throw new ArgumentException("from the work")));
+                () => manager.Run(() => throw new ArgumentException("from the work"), rollbackOnError: false));
             StringAssert.Contains("commit failed", (string)error.Data["UniSpring.Transaction.CompletionFailure"]);
         }
 

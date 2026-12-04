@@ -41,6 +41,7 @@ namespace UniSpringSmoke
         Task<int> Compute(string key, Task gate);
         Task<SmokeOther> OnMain();
         Task Plain();
+        Task Faulted(Task gate);
     }
 
     [Service]
@@ -64,6 +65,12 @@ namespace UniSpringSmoke
 
         [Synchronized]
         public Task Plain() => Task.CompletedTask;
+
+        [SingleFlight]
+        [Synchronized]
+        [MainThread(AlwaysQueue = true)]
+        [Transactional]
+        public Task Faulted(Task gate) => gate;
     }
 
     public enum SmokeKind

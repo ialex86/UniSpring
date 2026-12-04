@@ -36,6 +36,35 @@ namespace UniSpring.DependencyInjection.Editor
             };
         }
 
+        [MenuItem("Tools/UniSpring/Check Execution Contracts")]
+        private static void CheckExecutionContracts()
+        {
+            foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+            foreach (var type in Types(assembly))
+            {
+                if (!type.IsClass || type.IsAbstract || !ComponentScanner.IsComponent(type)) continue;
+                foreach (var method in type.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
+                {
+                    try
+                    {
+                        var sync = method.GetCustomAttribute<SynchronizedAttribute>(true);
+                        if (sync != null)
+                        {
+                            TaskAdviceShape.Validate(method);
+                            _ = new ArgumentKey(method, sync.Key, sync.Keys);
+                            if (sync.TimeoutMilliseconds < -1) throw new ArgumentOutOfRangeException(nameof(sync.TimeoutMilliseconds));
+                        }
+                        var flight = method.GetCustomAttribute<SingleFlightAttribute>(true);
+                        if (flight == null) continue;
+                        TaskAdviceShape.Validate(method);
+                        var warning = ArgumentKey.PartialKeyWarning(method, flight.Key, flight.Keys);
+                        if (warning != null) Debug.LogWarning("UniSpring: " + warning);
+                    }
+                    catch (Exception error) { Debug.LogError("UniSpring: " + method + ": " + error.Message); }
+                }
+            }
+        }
+
         [MenuItem("Tools/UniSpring/Generate IL2CPP Proxies")]
         private static void GenerateFromMenu() => Generate(true);
 
@@ -190,6 +219,14 @@ namespace UniSpring.DependencyInjection.Editor
                                     data.AttributeType == typeof(SingleFlightAttribute)))
                             {
                                 TaskAdviceShape.Validate(method);
+                                var sync = method.GetCustomAttribute<SynchronizedAttribute>(true);
+                                if (sync != null)
+                                {
+                                    _ = new ArgumentKey(method, sync.Key, sync.Keys);
+                                    if (sync.TimeoutMilliseconds < -1) throw new ArgumentOutOfRangeException(nameof(sync.TimeoutMilliseconds));
+                                }
+                                var flight = method.GetCustomAttribute<SingleFlightAttribute>(true);
+                                if (flight != null) _ = new ArgumentKey(method, flight.Key, flight.Keys);
                                 var returned = method.ReturnType;
                                 if (!ProxySourceWriter.IsVisible(returned, assembly))
                                     throw new InvalidOperationException("Task advice result " + returned + " must be visible to " + assembly.GetName().Name);

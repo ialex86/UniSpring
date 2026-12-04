@@ -66,7 +66,7 @@ Add the package to `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.6.0"
+    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.6.1"
   }
 }
 ```
@@ -374,7 +374,7 @@ This is a unit test of the rule and service, not a test of assembly scanning or 
 | Context and scoped beans | `ApplicationContext`, Application / Scene / child scopes |
 | Inject a collection and build a strategy map | `[Strategy]`, `IKeyedStrategy<TKey>`, `StrategyRegistry<TKey, TStrategy>` |
 | Spring AOP | `IMethodInterceptor` (generated proxies on IL2CPP) |
-| `@Transactional` | `[Transactional]` (different default rollback policy) |
+| `@Transactional` | `[Transactional]` (rolls back on failure by default) |
 | `Lifecycle` / `SmartLifecycle` (conceptual) | `ILifecycle` |
 | `@Profile` | `[Profile]` |
 | `ApplicationEventPublisher` / `@EventListener` | `IEventPublisher` / `IEventListener<T>` |
@@ -526,9 +526,9 @@ public void Buy(CarId car)
 
 The method must implement an interface method; the container advises calls
 made through that interface. An async method keeps its transaction until its
-task completes. By default the transaction commits when the call ends, also
-when the method throws; set `RollbackOnError = true` when the store can discard
-its changes.
+task completes. The default commits on success and rolls back on failure or
+cancellation. Select `RollbackOnError = false` only when intentionally committing
+partial changes after a failure. Rollback does not undo arbitrary Unity or memory effects.
 
 For game saves, install `FileDocumentStore` from `UniSpring.Data` before warm-up; it also supplies the transaction manager. `InMemoryDocumentStore` is available for tests. See the [shop walkthrough](Documentation~/getting-started.md) for the complete setup.
 

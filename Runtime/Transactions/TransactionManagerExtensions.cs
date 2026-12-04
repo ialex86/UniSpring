@@ -1,5 +1,6 @@
 using System;
 using System.Threading.Tasks;
+using UniSpring.DependencyInjection;
 
 namespace UniSpring.Transactions
 {
@@ -8,17 +9,16 @@ namespace UniSpring.Transactions
     /// <see cref="TransactionalAttribute"/> cannot reach: IL2CPP builds (no
     /// run-time proxies), MonoBehaviours, private methods and classes resolved
     /// by their own type. The rules are the same as for the attribute: the
-    /// transaction commits when the work ends, also when it throws, unless
-    /// <c>rollbackOnError</c> is set; it is always disposed.
+    /// transaction commits on success and rolls back on failure by default; it is always disposed.
     /// </summary>
     public static class TransactionManagerExtensions
     {
         /// <summary>Opens a synchronization-aware explicit transaction scope. Call Commit only after success;
-        /// disposing an unfinished scope rolls back. Use Run/RunAsync for commit-on-error policy.</summary>
+        /// disposing an unfinished scope rolls back.</summary>
         public static ITransaction BeginScope(this ITransactionManager transactions)
             => new TransactionBoundaryScope(Begin(transactions));
 
-        public static void Run(this ITransactionManager transactions, Action work, bool rollbackOnError = false)
+        public static void Run(this ITransactionManager transactions, Action work, bool rollbackOnError = true)
         {
             if (work == null)
                 throw new ArgumentNullException(nameof(work));
@@ -63,7 +63,7 @@ namespace UniSpring.Transactions
             }
         }
 
-        public static T Run<T>(this ITransactionManager transactions, Func<T> work, bool rollbackOnError = false)
+        public static T Run<T>(this ITransactionManager transactions, Func<T> work, bool rollbackOnError = true)
         {
             if (work == null)
                 throw new ArgumentNullException(nameof(work));
@@ -82,6 +82,8 @@ namespace UniSpring.Transactions
                 try
                 {
                     result = work();
+                    if (!ReferenceEquals(result, null) && result.GetType() != typeof(T) && TaskOutcome.IsAwaitable(result.GetType()))
+                        throw new InvalidOperationException("Run received an awaitable result; use RunAsync.");
                 }
                 catch (Exception exception)
                 {
@@ -115,91 +117,53 @@ namespace UniSpring.Transactions
         /// completes. Commit, rollback and dispose run on the thread that
         /// completes it.
         /// </summary>
-        public static async Task RunAsync(
-            this ITransactionManager transactions, Func<Task> work, bool rollbackOnError = false)
+        public static Task RunAsync(this ITransactionManager transactions, Func<Task> work, bool rollbackOnError = true)
         {
-            if (work == null)
-                throw new ArgumentNullException(nameof(work));
-
-            var transaction = Begin(transactions);
-            var boundary = TransactionSynchronization.Enter();
-            Exception primary = null;
-            try
-            {
-                try
-                {
-                    var task = work() ?? throw new InvalidOperationException("The transactional work returned no task.");
-                    await task.ConfigureAwait(false);
-                }
-                catch (Exception exception)
-                {
-                    FinishAfterFailure(transaction, rollbackOnError, exception, boundary);
-                    throw;
-                }
-
-                CommitOrDrop(transaction, boundary);
-            }
-            catch (Exception exception)
-            {
-                primary = exception;
-                throw;
-            }
-            finally
-            {
-                try
-                {
-                    DisposeAfterCall(transaction, primary);
-                }
-                finally
-                {
-                    boundary.Dispose();
-                }
-            }
+            if (work == null) throw new ArgumentNullException(nameof(work));
+            return RunAsync<object>(transactions, () => TaskOutcome.Box(work()), rollbackOnError);
         }
 
-        /// <inheritdoc cref="RunAsync(ITransactionManager, Func{Task}, bool)"/>
-        public static async Task<T> RunAsync<T>(
-            this ITransactionManager transactions, Func<Task<T>> work, bool rollbackOnError = false)
+        public static Task<T> RunAsync<T>(this ITransactionManager transactions, Func<Task<T>> work, bool rollbackOnError = true)
         {
-            if (work == null)
-                throw new ArgumentNullException(nameof(work));
+            if (work == null) throw new ArgumentNullException(nameof(work));
+            var completion = TaskOutcome.Completion<T>();
+            _ = RunAsyncCore(transactions, work, rollbackOnError, completion);
+            return completion.Task;
+        }
 
-            var transaction = Begin(transactions);
-            var boundary = TransactionSynchronization.Enter();
+        private static async Task RunAsyncCore<T>(ITransactionManager transactions, Func<Task<T>> work,
+            bool rollbackOnError, TaskCompletionSource<T> completion)
+        {
+            ITransaction transaction = null;
+            TransactionSynchronization.Boundary boundary = null;
+            Task<T> task = null;
+            T result = default;
             Exception primary = null;
             try
             {
-                T result;
+                transaction = Begin(transactions);
+                boundary = TransactionSynchronization.Enter();
                 try
                 {
-                    var task = work() ?? throw new InvalidOperationException("The transactional work returned no task.");
+                    task = work() ?? throw new InvalidOperationException("The transactional work returned no task.");
                     result = await task.ConfigureAwait(false);
                 }
-                catch (Exception exception)
-                {
-                    FinishAfterFailure(transaction, rollbackOnError, exception, boundary);
-                    throw;
-                }
-
-                CommitOrDrop(transaction, boundary);
-                return result;
+                catch (Exception error) { primary = error; }
+                if (primary == null) CommitOrDrop(transaction, boundary);
+                else FinishAfterFailure(transaction, rollbackOnError, primary, boundary);
             }
-            catch (Exception exception)
-            {
-                primary = exception;
-                throw;
-            }
+            catch (Exception error) { primary = primary ?? error; }
             finally
             {
-                try
-                {
-                    DisposeAfterCall(transaction, primary);
-                }
+                try { if (transaction != null) DisposeAfterCall(transaction, primary); }
+                catch (Exception error) { primary = primary ?? error; }
                 finally
                 {
-                    boundary.Dispose();
+                    try { boundary?.Dispose(); }
+                    catch (Exception error) { primary = primary ?? error; }
                 }
             }
+            TaskOutcome.Publish(completion, task, result, primary);
         }
 
         private static ITransaction Begin(ITransactionManager transactions)

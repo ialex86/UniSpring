@@ -8,8 +8,8 @@ namespace UniSpring.Transactions
     /// The advice behind <see cref="TransactionalAttribute"/>: a
     /// <see cref="ITransactionManager.Begin"/> around the whole call, and
     /// around its task for an async method. The transaction is committed when
-    /// the call ends; with <see cref="TransactionalAttribute.RollbackOnError"/>
-    /// it is rolled back instead when the method throws.
+    /// the call succeeds; by default it is rolled back when the method throws.
+    /// Set <see cref="TransactionalAttribute.RollbackOnError"/> to false for an explicit partial commit.
     /// <para>
     /// The container creates this interceptor during warm-up, so the package
     /// ships a manager that refuses to begin until the application registers

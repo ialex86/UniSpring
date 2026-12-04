@@ -9,8 +9,7 @@ namespace UniSpring.Transactions
     /// <para>
     /// Disposing a transaction that was not committed releases it without
     /// handing its changes over; an implementation may then discard them.
-    /// <see cref="TransactionalAttribute"/> commits when the advised call
-    /// ends, so a transaction it opened always reaches the store.
+    /// <see cref="TransactionalAttribute"/> commits on success and rolls back on failure by default.
     /// </para>
     /// </summary>
     public interface ITransaction : IDisposable
@@ -23,9 +22,8 @@ namespace UniSpring.Transactions
         void Commit();
 
         /// <summary>
-        /// Discards the changes this transaction still holds. Not called by
-        /// <see cref="TransactionalAttribute"/> unless the method is marked
-        /// with <see cref="TransactionalAttribute.RollbackOnError"/>. A store
+        /// Discards the changes this transaction still holds. Called on failure by
+        /// <see cref="TransactionalAttribute"/> unless RollbackOnError is explicitly false. A store
         /// that cannot undo in-memory changes may treat it as
         /// <see cref="Commit"/>.
         /// </summary>

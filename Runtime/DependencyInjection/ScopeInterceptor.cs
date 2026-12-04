@@ -131,6 +131,8 @@ namespace UniSpring.DependencyInjection
 
         private static MethodScope CreateAwaited(Type returnType)
         {
+            if (returnType != typeof(Task) && (!returnType.IsGenericType || returnType.GetGenericTypeDefinition() != typeof(Task<>)))
+                throw new NotSupportedException("Scope advice requires Task or Task<T>, not a Task subclass: " + returnType);
             var result = returnType.IsGenericType ? returnType.GetGenericArguments()[0] : typeof(object);
             return (MethodScope)Activator.CreateInstance(typeof(Awaited<>).MakeGenericType(result));
         }
@@ -147,6 +149,8 @@ namespace UniSpring.DependencyInjection
                     try
                     {
                         result = invocation.Proceed();
+                        if (result != null && result.GetType() != invocation.Method.ReturnType && TaskOutcome.IsAwaitable(result.GetType()))
+                            throw new InvalidOperationException("Synchronous scope received an awaitable result: " + invocation.TargetMethod);
                     }
                     catch (Exception exception)
                     {
@@ -173,44 +177,43 @@ namespace UniSpring.DependencyInjection
         private sealed class Awaited<TResult> : MethodScope
         {
             public override object Run(ScopeInterceptor interceptor, IMethodInvocation invocation)
-                => RunAsync(interceptor, invocation);
-
-            // An async method: what Open sets in an AsyncLocal stays in this flow and does not leak to the caller.
-            private static async Task<TResult> RunAsync(ScopeInterceptor interceptor, IMethodInvocation invocation)
             {
-                var scope = interceptor.OpenFor(invocation);
+                var completion = TaskOutcome.Completion<TResult>();
+                _ = RunAsync(interceptor, invocation, completion);
+                return completion.Task;
+            }
+
+            // The async runner isolates AsyncLocal changes; its own Task is never the public result.
+            private static async Task RunAsync(ScopeInterceptor interceptor, IMethodInvocation invocation,
+                TaskCompletionSource<TResult> completion)
+            {
+                IDisposable scope = null;
+                Task task = null;
+                TResult result = default;
                 Exception primary = null;
                 try
                 {
-                    TResult result;
+                    scope = interceptor.OpenFor(invocation);
                     try
                     {
-                        var task = invocation.Proceed() as Task ?? throw new InvalidOperationException(
-                            invocation.TargetMethod.DeclaringType?.FullName + "." + invocation.TargetMethod.Name +
-                            " returned no task.");
-                        // No hop to the caller's context here: the scope closes as soon as the method's task completes,
-                        // and the caller's own await goes back to its context as it always does.
+                        task = invocation.Proceed() as Task ?? throw new InvalidOperationException(
+                            invocation.TargetMethod.Name + " returned no task.");
                         await task.ConfigureAwait(false);
                         result = task is Task<TResult> typed ? typed.Result : default;
                     }
-                    catch (Exception exception)
-                    {
-                        interceptor.CompleteFor(scope, exception);
-                        throw;
-                    }
-
-                    interceptor.CompleteFor(scope, null);
-                    return result;
+                    catch (Exception exception) { primary = exception; }
+                    interceptor.CompleteFor(scope, primary);
                 }
-                catch (Exception exception)
-                {
-                    primary = exception;
-                    throw;
-                }
+                catch (Exception exception) { primary = primary ?? exception; }
                 finally
                 {
-                    ScopeInterceptor.DisposeFor(scope, primary);
+                    if (scope != null)
+                    {
+                        try { ScopeInterceptor.DisposeFor(scope, primary); }
+                        catch (Exception exception) { primary = primary ?? exception; }
+                    }
                 }
+                TaskOutcome.Publish(completion, task, result, primary);
             }
         }
     }

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Reflection;
 using System.Threading.Tasks;
+using System.Threading;
 using UnityEngine.Scripting;
 
 namespace UniSpring.DependencyInjection
@@ -54,11 +55,7 @@ namespace UniSpring.DependencyInjection
         private sealed class Plain : TaskAdviceShape
         {
             internal override object Invoke(TaskInterceptor advice, IMethodInvocation invocation)
-                => advice.RunFor(invocation, async () =>
-                {
-                    await ((Task)invocation.Proceed() ?? throw new InvalidOperationException("The method returned no task.")).ConfigureAwait(false);
-                    return (object)null;
-                });
+                => advice.RunFor(invocation, () => TaskOutcome.Box((Task)invocation.Proceed()));
         }
 
         internal sealed class Typed<T> : TaskAdviceShape
@@ -66,6 +63,112 @@ namespace UniSpring.DependencyInjection
             internal override object Invoke(TaskInterceptor advice, IMethodInvocation invocation)
                 => advice.RunFor(invocation, () => (Task<T>)invocation.Proceed() ??
                     throw new InvalidOperationException("The method returned no task."));
+        }
+    }
+
+    // An await observes only one exception, and an async builder treats every thrown OCE as cancellation.
+    // Mirror the original task explicitly after the advice has finished its cleanup.
+    internal static class TaskOutcome
+    {
+        private static readonly ConcurrentDictionary<Type, bool> s_Awaitables = new ConcurrentDictionary<Type, bool>();
+        internal static bool IsAwaitable(Type type) => s_Awaitables.GetOrAdd(type,
+            value => typeof(Task).IsAssignableFrom(value) || value.GetMethod("GetAwaiter", Type.EmptyTypes) != null);
+
+        internal static TaskCompletionSource<T> Completion<T>()
+            => new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        internal static void Publish<T>(TaskCompletionSource<T> completion, Task original, T result, Exception error)
+        {
+            if (original != null && original.IsFaulted)
+                completion.TrySetException(original.Exception.InnerExceptions);
+            else if (error is OperationCanceledException cancelled)
+                completion.TrySetCanceled(cancelled.CancellationToken);
+            else if (error != null)
+                completion.TrySetException(error);
+            else if (original != null && original.IsCanceled)
+                completion.TrySetCanceled();
+            else
+                completion.TrySetResult(result);
+        }
+
+        internal static Task<object> Box(Task task)
+        {
+            if (task == null)
+                throw new InvalidOperationException("The method returned no task.");
+            var completion = Completion<object>();
+            _ = BoxCore(task, completion);
+            return completion.Task;
+        }
+
+        private static async Task BoxCore(Task task, TaskCompletionSource<object> completion)
+        {
+            Exception error = null;
+            try { await task.ConfigureAwait(false); }
+            catch (Exception failure) { error = failure; }
+            Publish(completion, task, null, error);
+        }
+
+        internal static Task<T> Flatten<T>(Task<Task<T>> outer)
+        {
+            var completion = Completion<T>();
+            _ = FlattenCore(outer, completion);
+            return completion.Task;
+        }
+
+        private static async Task FlattenCore<T>(Task<Task<T>> outer, TaskCompletionSource<T> completion)
+        {
+            Task original = outer;
+            T value = default;
+            Exception error = null;
+            try
+            {
+                var inner = await outer.ConfigureAwait(false) ?? throw new InvalidOperationException("The method returned no task.");
+                original = inner;
+                value = await inner.ConfigureAwait(false);
+            }
+            catch (Exception failure) { error = failure; }
+            Publish(completion, original, value, error);
+        }
+
+        // Cancel this consumer's wait, never the shared producer. If completion is already observable it wins.
+        internal static Task<T> Wait<T>(Task<T> task, CancellationToken token)
+        {
+            if (!token.CanBeCanceled || task.IsCompleted)
+                return task;
+            return WaitCore(task, token);
+        }
+
+        private static Task<T> WaitCore<T>(Task<T> task, CancellationToken token)
+        {
+            var completion = Completion<T>();
+            _ = WaitCoreAsync(task, token, completion);
+            return completion.Task;
+        }
+
+        private static async Task WaitCoreAsync<T>(Task<T> task, CancellationToken token, TaskCompletionSource<T> completion)
+        {
+            try
+            {
+                var signal = Completion<bool>();
+                CancellationTokenRegistration registration;
+                if (ExecutionContext.IsFlowSuppressed()) registration = token.Register(() => signal.TrySetResult(true));
+                else using (ExecutionContext.SuppressFlow()) registration = token.Register(() => signal.TrySetResult(true));
+                using (registration)
+                {
+                    await Task.WhenAny(task, signal.Task).ConfigureAwait(false);
+                    if (!task.IsCompleted)
+                    {
+                        completion.TrySetCanceled(token);
+                        return;
+                    }
+                    T value = default;
+                    Exception error = null;
+                    try { value = await task.ConfigureAwait(false); }
+                    catch (Exception failure) { error = failure; }
+                    Publish(completion, task, value, error);
+                }
+            }
+            catch (Exception error) { Publish(completion, null, default, error); }
         }
     }
 

@@ -50,7 +50,7 @@ Keep external effects out of constructors. Events published during startup are d
 
 Use a direct method call when a result, invariant or required operation is part of the current use case. Use events for independent reactions (a UI feed, statistics or an achievement), not as a way to hide the dependency graph. Events are synchronous by default, not a job queue; `[AfterCommit]` defers logical completion but is not disk durability or an outbox. Publish immutable event values and avoid sharing mutable state through them.
 
-The transaction boundary belongs at a use case that changes related documents. Specify `RollbackOnError = true` where rollback is required; UniSpring's default is commit even on a thrown exception. Do not parallelize work inside one ambient transaction. Independent flows use last-commit-wins, not serializable isolation. Coordinate reset and shutdown with writers. See [transactions](transactions.md).
+The transaction boundary belongs at a use case that changes related documents. UniSpring rolls back on exceptions and cancellation by default; explicitly select `RollbackOnError = false` only when partial commit is required. Do not parallelize work inside one ambient transaction. Independent flows use last-commit-wins, not serializable isolation. Coordinate reset and shutdown with writers. See [transactions](transactions.md).
 
 ## A bounded task for a coding agent
 

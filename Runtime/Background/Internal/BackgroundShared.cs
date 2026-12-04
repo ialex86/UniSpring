@@ -2,6 +2,8 @@ using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using UniSpring.DependencyInjection;
 using UniSpring.Logging;
 
@@ -19,9 +21,41 @@ namespace UniSpring.Background.Internal
         private readonly object m_Gate = new object();
         private readonly HashSet<Pending> m_Active = new HashSet<Pending>();
         private volatile bool m_Stopping;
-        private readonly Dictionary<string, Queue<SerialWork>> m_Lanes =
-            new Dictionary<string, Queue<SerialWork>>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Lane> m_Lanes = new Dictionary<string, Lane>(StringComparer.Ordinal);
         private readonly int m_MainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
+
+        private long m_MainCompleted, m_MainSlow, m_MainMax, m_MainTotal;
+        private double m_SlowCallbackMilliseconds;
+        public double SlowCallbackMilliseconds
+        {
+            get { lock (m_Gate) return m_SlowCallbackMilliseconds; }
+            set
+            {
+                if (value < 0 || double.IsNaN(value) || double.IsInfinity(value)) throw new ArgumentOutOfRangeException(nameof(value));
+                lock (m_Gate) m_SlowCallbackMilliseconds = value;
+            }
+        }
+        public MainThreadStat MainThreadStats
+        {
+            get { lock (m_Gate) return new MainThreadStat(m_MainCompleted, m_MainSlow, Milliseconds(m_MainMax), Milliseconds(m_MainTotal)); }
+        }
+        internal void RecordMainThread(long ticks)
+        {
+            bool slow;
+            lock (m_Gate)
+            {
+                m_MainCompleted++;
+                m_MainMax = Math.Max(m_MainMax, ticks);
+                m_MainTotal += ticks;
+                slow = m_SlowCallbackMilliseconds > 0 && Milliseconds(ticks) >= m_SlowCallbackMilliseconds;
+                if (slow) m_MainSlow++;
+            }
+            if (slow)
+            {
+                try { GameLog.Warn("Main-thread callback took " + Milliseconds(ticks).ToString("F2") + " ms."); }
+                catch (Exception error) { UnityEngine.Debug.LogException(error); }
+            }
+        }
 
         public bool IsMainThread => System.Threading.Thread.CurrentThread.ManagedThreadId == m_MainThread;
 
@@ -56,105 +90,293 @@ namespace UniSpring.Background.Internal
             }
         }
 
-        /// <summary>A named FIFO. Only its head enters the pool, so a waiting lane occupies no worker.</summary>
-        public void SubmitSerial(string queue, IPoolWork work, Pending pending, BackgroundPriority priority)
+        private sealed class Lane
         {
-            if (string.IsNullOrWhiteSpace(queue))
-                throw new ArgumentException("A queue name is required.", nameof(queue));
-            SerialWork head = null;
-            bool rejected = false;
+            public readonly LinkedList<SerialWork> Items = new LinkedList<SerialWork>();
+            public QueueOptions Options = QueueOptions.Default;
+            public bool Configured;
+            public int Peak;
+            public long Accepted, Finished, Rejected, Dropped;
+            public double MaxWait;
+            public TaskCompletionSource<bool> Space;
+            public void Changed()
+            {
+                var signal = Space;
+                Space = null;
+                signal?.TrySetResult(true);
+            }
+        }
+
+        private static void ValidateQueue(string queue)
+        {
+            if (string.IsNullOrWhiteSpace(queue)) throw new ArgumentException("A queue name is required.", nameof(queue));
+        }
+
+        public void ConfigureQueue(string queue, QueueOptions options)
+        {
+            ValidateQueue(queue);
             lock (m_Gate)
             {
-                if (m_Stopping || Pool.IsStopped)
-                    rejected = true;
+                if (m_Stopping) throw new ObjectDisposedException(nameof(BackgroundShared));
+                if (!m_Lanes.TryGetValue(queue, out var lane)) m_Lanes.Add(queue, lane = new Lane());
+                lane.Configured = true;
+                lane.Options = options;
+                lane.Changed();
+            }
+        }
+
+        public BackgroundQueueStat[] QueueStats()
+        {
+            lock (m_Gate)
+            {
+                var stats = new BackgroundQueueStat[m_Lanes.Count];
+                var i = 0;
+                var now = Stopwatch.GetTimestamp();
+                foreach (var pair in m_Lanes)
+                {
+                    var lane = pair.Value;
+                    var oldest = lane.Items.First?.Next;
+                    stats[i++] = new BackgroundQueueStat(pair.Key, lane.Items.Count, lane.Options.Capacity, lane.Peak,
+                        lane.Accepted, lane.Finished, lane.Rejected, lane.Dropped,
+                        oldest == null ? 0 : Milliseconds(now - oldest.Value.Submitted), lane.MaxWait);
+                }
+                return stats;
+            }
+        }
+        private static double Milliseconds(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
+
+        public void SubmitSerial(string queue, IPoolWork work, Pending pending, BackgroundPriority priority,
+            CancellationToken token = default, object latestKey = null, bool barrier = false)
+            => TrySubmitSerial(queue, work, pending, priority, token, latestKey, barrier, false, out _);
+
+        // A false return is solely a request to wait and retry admission. No slot or active result is retained.
+        public bool TrySubmitSerial(string queue, IPoolWork work, Pending pending, BackgroundPriority priority,
+            CancellationToken token, object latestKey, bool barrier, bool wait, out Task<bool> space)
+        {
+            ValidateQueue(queue);
+            space = null;
+            SerialWork head = null, removed = null, admitted = null;
+            Exception refusal = null;
+            lock (m_Gate)
+            {
+                if (m_Stopping || Pool.IsStopped) refusal = new OperationCanceledException("The background queue stopped.");
+                else if (token.IsCancellationRequested) refusal = new OperationCanceledException(token);
                 else
                 {
-                    if (!m_Lanes.TryGetValue(queue, out var lane))
-                        m_Lanes.Add(queue, lane = new Queue<SerialWork>());
-                    var item = new SerialWork(this, queue, work, priority);
-                    m_Active.Add(pending);
-                    lane.Enqueue(item);
-                    if (lane.Count == 1)
+                    if (!m_Lanes.TryGetValue(queue, out var lane)) m_Lanes.Add(queue, lane = new Lane());
+                    // Only replace within the suffix of explicitly coalescible requests. An ordinary
+                    // write or barrier is an ordering boundary, and the admitted head is never removed.
+                    LinkedListNode<SerialWork> victim = null;
+                    if (latestKey != null)
                     {
-                        if (Inline)
-                            head = item;
-                        else if (!Pool.TryEnqueue(item, priority))
+                        for (var node = lane.Items.Last; node != null && node != lane.Items.First && node.Value.LatestKey != null; node = node.Previous)
+                            if (Equals(node.Value.LatestKey, latestKey)) { victim = node; break; }
+                    }
+                    var full = lane.Options.Capacity > 0 && lane.Items.Count >= lane.Options.Capacity;
+                    if (full && lane.Options.Overflow != QueueOverflow.ReplaceLatest) victim = null;
+                    // Never increase a lane already over its new capacity. A barrier is never a drop candidate.
+                    if (full && victim == null && !barrier && lane.Options.Overflow == QueueOverflow.DropOldest && lane.Items.Count == lane.Options.Capacity)
+                    {
+                        for (var node = lane.Items.First?.Next; node != null; node = node.Next)
+                            if (!node.Value.Barrier) { victim = node; break; }
+                    }
+                    if (full && (victim == null || lane.Items.Count > lane.Options.Capacity))
+                    {
+                        if (wait && lane.Options.Overflow == QueueOverflow.Wait)
                         {
-                            m_Lanes.Remove(queue);
-                            rejected = true;
+                            if (lane.Space == null) lane.Space = TaskOutcome.Completion<bool>();
+                            space = lane.Space.Task;
+                            return false;
+                        }
+                        lane.Rejected++;
+                        refusal = new BackgroundQueueFullException(queue);
+                    }
+                    else
+                    {
+                        if (victim != null)
+                        {
+                            removed = victim.Value;
+                            lane.Items.Remove(victim);
+                            lane.Dropped++;
+                        }
+                        admitted = new SerialWork(this, queue, work, pending, priority, latestKey, barrier);
+                        lane.Items.AddLast(admitted);
+                        lane.Accepted++;
+                        lane.Peak = Math.Max(lane.Peak, lane.Items.Count);
+                        m_Active.Add(pending);
+                        if (lane.Items.Count == 1)
+                        {
+                            if (Inline) head = admitted;
+                            else if (!Pool.TryEnqueue(admitted, priority))
+                            {
+                                lane.Items.Clear();
+                                lane.Dropped++;
+                                lane.Changed();
+                                if (!lane.Configured) m_Lanes.Remove(queue);
+                                refusal = new OperationCanceledException("The background pool stopped.");
+                            }
                         }
                     }
                 }
             }
-            if (rejected)
+            removed?.Cancel("superseded or evicted before execution");
+            if (refusal != null)
+            {
+                // Dispose the body's references and publish the specific rejection, not generic shutdown.
+                pending.Reject(refusal);
                 work.Dropped();
+            }
             else
+            {
+                admitted?.Watch(token);
                 head?.Run(0);
+            }
+            return true;
         }
 
-        private SerialWork Advance(SerialWork finished)
+        // Discard is distinct from cancellation of running work. A waiting serial body can release its references now.
+        internal void DiscardSerial(Pending result)
         {
-            Queue<SerialWork> refused = null;
+            SerialWork found = null;
             lock (m_Gate)
             {
-                if (!m_Lanes.TryGetValue(finished.Queue, out var lane))
-                    return null;
-                if (!ReferenceEquals(lane.Peek(), finished))
-                    return null;
-                lane.Dequeue();
-                if (lane.Count == 0)
-                    m_Lanes.Remove(finished.Queue);
-                else
+                foreach (var lane in m_Lanes.Values)
                 {
-                    var next = lane.Peek();
-                    if (!m_Stopping && Inline && !Pool.IsStopped)
-                        return next;
-                    if (!m_Stopping && Pool.TryEnqueue(next, next.Priority))
-                        return null;
-                    m_Lanes.Remove(finished.Queue);
-                    refused = lane;
+                    foreach (var item in lane.Items)
+                        if (ReferenceEquals(item.Result, result)) { found = item; break; }
+                    if (found != null) break;
                 }
             }
-            if (refused != null)
-                foreach (var item in refused)
-                    item.Work.Dropped();
+            if (found != null) CancelWaiting(found);
+        }
+
+        private void CancelWaiting(SerialWork item)
+        {
+            var head = false;
+            lock (m_Gate)
+            {
+                if (!m_Lanes.TryGetValue(item.Queue, out var lane)) return;
+                var node = lane.Items.Find(item);
+                if (node == null) return;
+                head = node == lane.Items.First;
+                if (head)
+                {
+                    // The pool may have already granted the head. Never revoke running work.
+                    if (Inline || Pool.Withdraw(item) == 0) return;
+                }
+                else
+                {
+                    lane.Items.Remove(node);
+                    lane.Dropped++;
+                    lane.Changed();
+                }
+            }
+            item.Cancel("cancelled before execution");
+            if (head) Advance(item, true, true);
+        }
+
+        private void Starting(SerialWork item)
+        {
+            lock (m_Gate)
+                if (m_Lanes.TryGetValue(item.Queue, out var lane))
+                    lane.MaxWait = Math.Max(lane.MaxWait, Milliseconds(Stopwatch.GetTimestamp() - item.Submitted));
+        }
+
+        private SerialWork Advance(SerialWork finished, bool dropped = false, bool forcePool = false)
+        {
+            LinkedList<SerialWork> refused = null;
+            lock (m_Gate)
+            {
+                if (!m_Lanes.TryGetValue(finished.Queue, out var lane) || lane.Items.First?.Value != finished) return null;
+                lane.Items.RemoveFirst();
+                if (dropped) lane.Dropped++; else lane.Finished++;
+                lane.Changed();
+                if (lane.Items.Count == 0)
+                {
+                    if (!lane.Configured) m_Lanes.Remove(finished.Queue);
+                    return null;
+                }
+                var next = lane.Items.First.Value;
+                if (!m_Stopping && Inline && !Pool.IsStopped && !forcePool) return next;
+                if (!m_Stopping && Pool.TryEnqueue(next, next.Priority)) return null;
+                refused = new LinkedList<SerialWork>(lane.Items);
+                lane.Dropped += lane.Items.Count;
+                lane.Items.Clear();
+                if (!lane.Configured) m_Lanes.Remove(finished.Queue);
+            }
+            foreach (var item in refused) item.Cancel("the background pool stopped");
             return null;
         }
 
         private sealed class SerialWork : IPoolWork
         {
             private readonly BackgroundShared m_Owner;
+            private readonly object m_WatchGate = new object();
+            private CancellationTokenRegistration m_Watch;
+            private bool m_Retired;
             public readonly string Queue;
             public readonly IPoolWork Work;
+            public readonly Pending Result;
             public readonly BackgroundPriority Priority;
+            public readonly object LatestKey;
+            public readonly bool Barrier;
+            public readonly long Submitted = Stopwatch.GetTimestamp();
 
-            public SerialWork(BackgroundShared owner, string queue, IPoolWork work, BackgroundPriority priority)
+            public SerialWork(BackgroundShared owner, string queue, IPoolWork work, Pending result,
+                BackgroundPriority priority, object latestKey, bool barrier)
+            { m_Owner = owner; Queue = queue; Work = work; Result = result; Priority = priority; LatestKey = latestKey; Barrier = barrier; }
+
+            public void Watch(CancellationToken token)
             {
-                m_Owner = owner;
-                Queue = queue;
-                Work = work;
-                Priority = priority;
+                if (!token.CanBeCanceled) return;
+                CancellationTokenRegistration registration;
+                if (ExecutionContext.IsFlowSuppressed()) registration = token.Register(() => m_Owner.CancelWaiting(this));
+                else using (ExecutionContext.SuppressFlow()) registration = token.Register(() => m_Owner.CancelWaiting(this));
+                lock (m_WatchGate)
+                {
+                    if (!m_Retired) { m_Watch = registration; return; }
+                }
+                registration.Dispose();
+            }
+
+            private void RetireWatch()
+            {
+                CancellationTokenRegistration registration;
+                lock (m_WatchGate)
+                {
+                    m_Retired = true;
+                    registration = m_Watch;
+                    m_Watch = default;
+                }
+                registration.Dispose();
             }
 
             public void Run(int worker)
             {
-                // Iterative drain in inline mode, including work submitted reentrantly by a body.
                 for (var item = this; item != null; item = m_Owner.Advance(item))
                 {
+                    item.RetireWatch();
+                    m_Owner.Starting(item);
                     try { item.Work.Run(worker); }
                     catch (Exception error)
                     {
-                        // IPoolWork implementations normally handle their own exceptions.
+                        item.Result.Reject(error);
                         GameLog.Error("Background: sequential work failed.", error);
                     }
                 }
             }
 
+            public void Cancel(string why)
+            {
+                RetireWatch();
+                Result.Reject(new OperationCanceledException(why));
+                Work.Dropped();
+            }
+
             public void Dropped()
             {
-                Work.Dropped();
-                var next = m_Owner.Advance(this);
-                next?.Run(0);
+                Cancel("the background pool stopped");
+                m_Owner.Advance(this, true)?.Run(0);
             }
         }
 
@@ -162,7 +384,7 @@ namespace UniSpring.Background.Internal
         public void Stop()
         {
             Pending[] active;
-            var waiting = new List<IPoolWork>();
+            var waiting = new List<SerialWork>();
             lock (m_Gate)
             {
                 if (m_Stopping)
@@ -171,9 +393,9 @@ namespace UniSpring.Background.Internal
                 foreach (var lane in m_Lanes.Values)
                 {
                     // The head is owned by the pool or the inline caller; never race its Run/Dropped.
-                    lane.Dequeue();
-                    foreach (var item in lane)
-                        waiting.Add(item.Work);
+                    for (var node = lane.Items.First?.Next; node != null; node = node.Next)
+                        waiting.Add(node.Value);
+                    lane.Changed();
                 }
                 m_Lanes.Clear();
                 Pending queued;
@@ -186,7 +408,7 @@ namespace UniSpring.Background.Internal
             foreach (var pending in active)
                 pending.CancelForStop();
             foreach (var work in waiting)
-                work.Dropped();
+                work.Cancel("the background queue stopped");
         }
 
         /// <summary>Any thread: the result has something to call on the main thread.</summary>

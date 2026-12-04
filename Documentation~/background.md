@@ -199,8 +199,8 @@ does not prevent the other callbacks from running.
   the bean is created. `T` is a class.
 - When `[Async]` and `[Transactional]` advise the same method, `[Async]` is
   outermost: the transaction opens on the thread that runs the body, commits
-  when that body returns, and rolls back on a thrown exception only when
-  `RollbackOnError` is set. A nested transactional call joins the same flow.
+  when that body returns normally, and rolls back on a thrown exception by default.
+  `RollbackOnError = false` explicitly commits despite an error. A nested transactional call joins the same flow.
   The returned `Pending<T>` is *not* part of the transaction: a later failure
   of an inner Pending or a caller's `Discard` cannot undo a body already
   committed. If cancellation occurs while a body is running, its transaction

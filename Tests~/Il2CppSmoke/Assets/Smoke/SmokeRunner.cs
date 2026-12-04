@@ -24,6 +24,7 @@ namespace UniSpringSmoke
             Task<int> firstTask = null;
             Task<SmokeOther> mainTask = null;
             Task plainTask = null;
+            Task faultedTask = null;
             Pending<object> dispatched = null;
             Pending<object> barrier = null;
             var asyncMainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
@@ -95,6 +96,9 @@ namespace UniSpringSmoke
                 Check("single flight shares in-flight result", ReferenceEquals(firstTask, taskService.Compute("same", gate.Task)));
                 gate.SetResult(true);
                 plainTask = taskService.Plain();
+                var faults = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                faults.SetException(new Exception[] { new OperationCanceledException("smoke fault"), new ArgumentException("second smoke fault") });
+                faultedTask = taskService.Faulted(faults.Task);
                 var queue = RuntimeContext.Get<IBackgroundQueue>();
                 dispatched = queue.Enqueue("smoke", () => { mainTask = taskService.OnMain(); });
                 barrier = queue.Barrier("smoke");
@@ -117,8 +121,10 @@ namespace UniSpringSmoke
             Check("[Async] callbacks completed", asyncComplete == 5);
             for (var frame = 0; frame < 120 && (firstTask == null || !firstTask.IsCompleted ||
                  dispatched == null || !dispatched.IsDone || barrier == null || !barrier.IsDone ||
-                 mainTask == null || !mainTask.IsCompleted || plainTask == null || !plainTask.IsCompleted); frame++)
+                 mainTask == null || !mainTask.IsCompleted || plainTask == null || !plainTask.IsCompleted || faultedTask == null || !faultedTask.IsCompleted); frame++)
                 yield return null;
+            Check("AOP faulted OCE is not cancellation", faultedTask != null && faultedTask.IsFaulted && !faultedTask.IsCanceled);
+            Check("AOP preserves all fault exceptions", faultedTask != null && faultedTask.Exception != null && faultedTask.Exception.InnerExceptions.Count == 2);
             Check("task value result and transaction", firstTask != null && firstTask.Status == TaskStatus.RanToCompletion && firstTask.Result == 42);
             Check("named queue barrier", dispatched != null && dispatched.TryTake(out _) && barrier != null && barrier.TryTake(out _));
             Check("main thread advice and external reference result", mainTask != null && mainTask.Status == TaskStatus.RanToCompletion && mainTask.Result.Value == asyncMainThread);

@@ -34,9 +34,9 @@ Benchmarks are separate from the functional suite. Run the same Unity version
 and machine with no other Unity processes competing for CPU:
 
 ```bash
-bash Tests~/Benchmarks/run-benchmark.sh /path/to/v0.5.1 /path/to/baseline.json
+bash Tests~/Benchmarks/run-benchmark.sh /path/to/v0.6.0 /path/to/baseline.json
 bash Tests~/Benchmarks/run-benchmark.sh /path/to/working/UniSpring /path/to/working.json
-bash Tests~/Benchmarks/compare.sh /path/to/v0.5.1 /path/to/working/UniSpring /path/to/raw-json 20
+bash Tests~/Benchmarks/compare.sh /path/to/v0.6.0 /path/to/working/UniSpring /path/to/raw-json 20
 ```
 
 `compare.sh` alternates baseline and working (the first-in-pair order swaps),

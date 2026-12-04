@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Concurrent;
 using System.Reflection;
+using System.Runtime.CompilerServices;
+using System.Threading;
 using UniSpring.Background.Internal;
 using UniSpring.DependencyInjection;
 using UnityEngine.Scripting;
@@ -47,10 +49,18 @@ namespace UniSpring.Background
                 throw new NotSupportedException(
                     "[Async] " + targetMethod.DeclaringType?.FullName + "." + targetMethod.Name +
                     " must return Pending<T>: its caller gets the result later.");
+            if (targetMethod.ContainsGenericParameters)
+                throw new NotSupportedException("[Async] requires a closed method: " + targetMethod);
+            foreach (var parameter in targetMethod.GetParameters())
+                if (parameter.ParameterType.IsByRef)
+                    throw new NotSupportedException("[Async] cannot defer ref/out parameters: " + targetMethod);
             // Validate during bean creation, not after the first request was submitted.
             var attribute = targetMethod.GetCustomAttribute<AsyncAttribute>(true);
             if (attribute.Queue != null && string.IsNullOrWhiteSpace(attribute.Queue))
                 throw new ArgumentException("[Async] Queue must be a non-empty name: " + targetMethod);
+            if (attribute.LatestBy != null && attribute.Queue == null && !attribute.Sequential)
+                throw new ArgumentException("[Async] LatestBy requires a sequential queue: " + targetMethod);
+            _ = new ArgumentKey(targetMethod, attribute.LatestBy);
             if (!Enum.IsDefined(typeof(BackgroundPriority), attribute.Priority))
                 throw new ArgumentOutOfRangeException(nameof(attribute.Priority));
             return true;
@@ -60,10 +70,12 @@ namespace UniSpring.Background
         {
             var plan = m_Plans.GetOrAdd(invocation.TargetMethod, MakePlan);
             var call = (AsyncCall)Activator.CreateInstance(plan.CallType, true);
-            var pending = call.Begin(m_Shared, invocation, plan.Queue != null);
+            var cancellation = plan.Arguments.Cancellation(invocation);
+            var pending = call.Begin(m_Shared, invocation, plan.Queue != null, cancellation);
             if (plan.Queue != null)
             {
-                m_Shared.SubmitSerial(plan.Queue, call, (Pending)pending, plan.Priority);
+                m_Shared.SubmitSerial(plan.Queue, call, (Pending)pending, plan.Priority, cancellation,
+                    plan.Latest ? new LatestKey(invocation.Target, invocation.TargetMethod, plan.Arguments.Get(invocation)) : null);
                 return pending;
             }
             bool inline;
@@ -85,6 +97,8 @@ namespace UniSpring.Background
             return new Plan
             {
                 Queue = queue,
+                Latest = attribute?.LatestBy != null,
+                Arguments = new ArgumentKey(targetMethod, attribute?.LatestBy),
                 CallType = typeof(AsyncCall<>).MakeGenericType(ResultOf(targetMethod.ReturnType)),
                 Priority = attribute != null ? attribute.Priority : BackgroundPriority.Normal
             };
@@ -96,11 +110,24 @@ namespace UniSpring.Background
                 ? returned.GetGenericArguments()[0]
                 : null;
 
+        private sealed class LatestKey : IEquatable<LatestKey>
+        {
+            private readonly object m_Target, m_Key;
+            private readonly MethodInfo m_Method;
+            internal LatestKey(object target, MethodInfo method, object key) { m_Target = target; m_Method = method; m_Key = key; }
+            public bool Equals(LatestKey other) => other != null && ReferenceEquals(m_Target, other.m_Target) &&
+                Equals(m_Method, other.m_Method) && Equals(m_Key, other.m_Key);
+            public override bool Equals(object other) => Equals(other as LatestKey);
+            public override int GetHashCode() => unchecked((RuntimeHelpers.GetHashCode(m_Target) * 397 ^ m_Method.GetHashCode()) * 397 ^ m_Key.GetHashCode());
+        }
+
         private sealed class Plan
         {
             public Type CallType;
             public BackgroundPriority Priority;
             public string Queue;
+            public bool Latest;
+            public ArgumentKey Arguments;
         }
     }
 }
@@ -113,7 +140,7 @@ namespace UniSpring.Background.Internal
     /// <summary>One [Async] call on its way through the pool.</summary>
     internal abstract class AsyncCall : IPoolWork
     {
-        public abstract object Begin(BackgroundShared shared, IMethodInvocation invocation, bool sequential = false);
+        public abstract object Begin(BackgroundShared shared, IMethodInvocation invocation, bool sequential = false, CancellationToken cancellation = default);
 
         public abstract void Run(int worker);
 
@@ -126,10 +153,12 @@ namespace UniSpring.Background.Internal
         private Pending<T> m_Pending;
         private IMethodInvocation m_Invocation;
         private bool m_Sequential;
+        private CancellationToken m_Cancellation;
 
-        public override object Begin(BackgroundShared shared, IMethodInvocation invocation, bool sequential = false)
+        public override object Begin(BackgroundShared shared, IMethodInvocation invocation, bool sequential = false, CancellationToken cancellation = default)
         {
             m_Sequential = sequential;
+            m_Cancellation = cancellation;
             m_Invocation = invocation;
             m_Pending = new Pending<T>(shared);
             return m_Pending;
@@ -143,6 +172,7 @@ namespace UniSpring.Background.Internal
                 return;
             try
             {
+                m_Cancellation.ThrowIfCancellationRequested();
                 var inner = (Pending<T>)invocation.Proceed();
                 if (m_Sequential && inner != null && !inner.IsDone && !inner.IsDiscarded)
                     throw new InvalidOperationException("A sequential [Async] body must return a completed Pending; " +

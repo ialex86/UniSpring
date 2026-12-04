@@ -2,18 +2,34 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Diagnostics;
 
 namespace UniSpring.DependencyInjection
 {
     /// <summary>Non-blocking acquisition. Dispose the lease to release the key; not reentrant.</summary>
     public interface IKeyedLock<TKey>
     {
-        Task<IDisposable> AcquireAsync(TKey key, CancellationToken cancellationToken = default);
+        Task<IDisposable> AcquireAsync(TKey key, CancellationToken cancellationToken = default, int timeoutMilliseconds = -1);
+        LockSnapshot<TKey>[] Snapshot();
     }
 
     public interface IAsyncLock
     {
-        Task<IDisposable> AcquireAsync(CancellationToken cancellationToken = default);
+        Task<IDisposable> AcquireAsync(CancellationToken cancellationToken = default, int timeoutMilliseconds = -1);
+        LockSnapshot<int>[] Snapshot();
+    }
+
+    /// <summary>Point-in-time observation; the thread is the grant thread, not an async ownership identity.</summary>
+    public readonly struct LockSnapshot<TKey>
+    {
+        public readonly TKey Key;
+        public readonly bool Held;
+        public readonly int OwnerThread;
+        public readonly int Waiting;
+        public readonly double HeldMilliseconds;
+        public readonly double OldestWaitMilliseconds;
+        internal LockSnapshot(TKey key, bool held, int ownerThread, int waiting, double heldMs, double waitMs)
+        { Key = key; Held = held; OwnerThread = ownerThread; Waiting = waiting; HeldMilliseconds = heldMs; OldestWaitMilliseconds = waitMs; }
     }
 
     /// <summary>Independent keys can run concurrently. Idle keys are removed; Dispose cancels waiting acquisitions,
@@ -24,7 +40,13 @@ namespace UniSpring.DependencyInjection
         {
             public readonly SemaphoreSlim Semaphore = new SemaphoreSlim(1, 1);
             public int References;
+            public bool Held;
+            public long HeldSince;
+            public int OwnerThread;
+            public readonly List<Waiter> Waiting = new List<Waiter>();
         }
+
+        private sealed class Waiter { public readonly long Started = Stopwatch.GetTimestamp(); }
 
         private readonly object m_Gate = new object();
         private readonly Dictionary<TKey, Entry> m_Entries;
@@ -39,10 +61,12 @@ namespace UniSpring.DependencyInjection
             m_StopToken = m_Stop.Token;
         }
 
-        public async Task<IDisposable> AcquireAsync(TKey key, CancellationToken cancellationToken = default)
+        public async Task<IDisposable> AcquireAsync(TKey key, CancellationToken cancellationToken = default, int timeoutMilliseconds = -1)
         {
             if (ReferenceEquals(key, null))
                 throw new ArgumentNullException(nameof(key));
+            if (timeoutMilliseconds < -1) throw new ArgumentOutOfRangeException(nameof(timeoutMilliseconds));
+            var requested = new Waiter();
             Entry entry;
             CancellationTokenSource linked;
             lock (m_Gate)
@@ -63,6 +87,7 @@ namespace UniSpring.DependencyInjection
                     throw;
                 }
                 entry.References++;
+                entry.Waiting.Add(requested);
             }
 
             var acquired = false;
@@ -70,7 +95,8 @@ namespace UniSpring.DependencyInjection
             {
                 using (linked)
                 {
-                    await entry.Semaphore.WaitAsync(linked.Token).ConfigureAwait(false);
+                    if (!await entry.Semaphore.WaitAsync(timeoutMilliseconds, linked.Token).ConfigureAwait(false))
+                        throw new TimeoutException("Timed out waiting for a UniSpring lock.");
                     acquired = true;
                     lock (m_Gate)
                     {
@@ -78,12 +104,17 @@ namespace UniSpring.DependencyInjection
                         if (m_Closed)
                             throw new OperationCanceledException(m_StopToken);
                         linked.Token.ThrowIfCancellationRequested();
+                        entry.Waiting.Remove(requested);
+                        entry.Held = true;
+                        entry.HeldSince = Stopwatch.GetTimestamp();
+                        entry.OwnerThread = Thread.CurrentThread.ManagedThreadId;
                     }
                     return new Lease(this, key, entry);
                 }
             }
             catch
             {
+                lock (m_Gate) entry.Waiting.Remove(requested);
                 Release(key, entry, acquired);
                 throw;
             }
@@ -92,7 +123,14 @@ namespace UniSpring.DependencyInjection
         private void Release(TKey key, Entry entry, bool acquired)
         {
             if (acquired)
+            {
+                lock (m_Gate)
+                {
+                    entry.Held = false;
+                    entry.OwnerThread = 0;
+                }
                 entry.Semaphore.Release();
+            }
             lock (m_Gate)
             {
                 if (--entry.References == 0)
@@ -104,6 +142,26 @@ namespace UniSpring.DependencyInjection
                     m_Stop.Dispose();
             }
         }
+
+        /// <summary>Sample these periodically for long holds and waits; no logging or user callbacks under the gate.</summary>
+        public LockSnapshot<TKey>[] Snapshot()
+        {
+            lock (m_Gate)
+            {
+                var now = Stopwatch.GetTimestamp();
+                var result = new LockSnapshot<TKey>[m_Entries.Count];
+                var index = 0;
+                foreach (var pair in m_Entries)
+                {
+                    var entry = pair.Value;
+                    result[index++] = new LockSnapshot<TKey>(pair.Key, entry.Held, entry.OwnerThread, entry.Waiting.Count,
+                        entry.Held ? Milliseconds(now - entry.HeldSince) : 0,
+                        entry.Waiting.Count == 0 ? 0 : Milliseconds(now - entry.Waiting[0].Started));
+                }
+                return result;
+            }
+        }
+        private static double Milliseconds(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
         public void Dispose()
         {
@@ -145,8 +203,9 @@ namespace UniSpring.DependencyInjection
     public sealed class AsyncLock : IAsyncLock, IDisposable
     {
         private readonly KeyedLock<int> m_Lock = new KeyedLock<int>();
-        public Task<IDisposable> AcquireAsync(CancellationToken cancellationToken = default)
-            => m_Lock.AcquireAsync(0, cancellationToken);
+        public Task<IDisposable> AcquireAsync(CancellationToken cancellationToken = default, int timeoutMilliseconds = -1)
+            => m_Lock.AcquireAsync(0, cancellationToken, timeoutMilliseconds);
+        public LockSnapshot<int>[] Snapshot() => m_Lock.Snapshot();
         public void Dispose() => m_Lock.Dispose();
     }
 }

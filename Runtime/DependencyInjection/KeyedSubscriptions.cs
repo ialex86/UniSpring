@@ -11,11 +11,11 @@ namespace UniSpring.DependencyInjection
     public sealed class KeyedSubscriptions<TKey, TValue> : IDisposable
     {
         private readonly object m_Gate = new object();
-        private readonly Dictionary<TKey, List<Subscription>> m_Routes;
+        private readonly Dictionary<TKey, Subscription[]> m_Routes;
         private bool m_Closed;
 
         public KeyedSubscriptions(IEqualityComparer<TKey> comparer = null)
-            => m_Routes = new Dictionary<TKey, List<Subscription>>(comparer);
+            => m_Routes = new Dictionary<TKey, Subscription[]>(comparer);
 
         public IDisposable Subscribe(TKey key, Action<TValue> listener)
         {
@@ -25,10 +25,12 @@ namespace UniSpring.DependencyInjection
             {
                 if (m_Closed)
                     throw new ObjectDisposedException(nameof(KeyedSubscriptions<TKey, TValue>));
-                if (!m_Routes.TryGetValue(key, out var route))
-                    m_Routes.Add(key, route = new List<Subscription>());
+                if (!m_Routes.TryGetValue(key, out var route)) route = Array.Empty<Subscription>();
                 var subscription = new Subscription(this, key, listener);
-                route.Add(subscription);
+                var next = new Subscription[route.Length + 1];
+                Array.Copy(route, next, route.Length);
+                next[route.Length] = subscription;
+                m_Routes[key] = next;
                 return subscription;
             }
         }
@@ -38,9 +40,8 @@ namespace UniSpring.DependencyInjection
             Subscription[] snapshot;
             lock (m_Gate)
             {
-                if (!m_Routes.TryGetValue(key, out var route))
+                if (!m_Routes.TryGetValue(key, out snapshot))
                     return;
-                snapshot = route.ToArray();
             }
             foreach (var subscription in snapshot)
             {
@@ -56,8 +57,14 @@ namespace UniSpring.DependencyInjection
         {
             lock (m_Gate)
             {
-                if (m_Routes.TryGetValue(key, out var route) && route.Remove(subscription) && route.Count == 0)
-                    m_Routes.Remove(key);
+                if (!m_Routes.TryGetValue(key, out var route)) return;
+                var index = Array.IndexOf(route, subscription);
+                if (index < 0) return;
+                if (route.Length == 1) { m_Routes.Remove(key); return; }
+                var next = new Subscription[route.Length - 1];
+                Array.Copy(route, 0, next, 0, index);
+                Array.Copy(route, index + 1, next, index, next.Length - index);
+                m_Routes[key] = next;
             }
         }
 
