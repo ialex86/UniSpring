@@ -102,6 +102,14 @@ namespace UniSpring.DependencyInjection
         private static readonly ConcurrentDictionary<Type, MethodScope> s_ByReturnType =
             new ConcurrentDictionary<Type, MethodScope>();
 
+        // A preserved generated caller forces the closed Task scope adapter into the player.
+        internal static void Keep<T>()
+        {
+            var scope = new Awaited<T>();
+            if (scope == null)
+                throw new InvalidOperationException();
+        }
+
         public static MethodScope For(Type returnType) => s_ByReturnType.GetOrAdd(returnType, Create);
 
         public abstract object Run(ScopeInterceptor interceptor, IMethodInvocation invocation);

@@ -46,6 +46,15 @@ namespace UniSpring.Transactions
                 Run(action);
         }
 
+        /// <summary>Runs after the outermost boundary rolls back or its commit fails. Outside a transaction
+        /// there is no rollback to observe, so the action is not called.</summary>
+        public static void AfterRollback(Action action)
+        {
+            if (action == null)
+                throw new ArgumentNullException(nameof(action));
+            TryHold(action, true);
+        }
+
         /// <summary>
         /// Registers <paramref name="committed"/> and <paramref name="rolledBack"/> on the open transaction of the
         /// flow in one step: either both are held (one of them runs when it ends) or, with no open transaction,

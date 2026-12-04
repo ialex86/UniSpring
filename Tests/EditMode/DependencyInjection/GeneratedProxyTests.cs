@@ -178,6 +178,35 @@ namespace UniSpring.DependencyInjection.Tests
             StringAssert.Contains("global::UniSpring.Background.AsyncAotHints.Keep<global::UniSpring.DependencyInjection.Tests.GeneratedProxyTests.AsyncValue>();", source);
         }
 
+        public interface ITaskProbe
+        {
+            System.Threading.Tasks.Task<int> Read();
+            System.Threading.Tasks.Task Touch();
+        }
+
+        [Service]
+        public sealed class TaskProbe : ITaskProbe
+        {
+            [MainThread]
+            [SingleFlight]
+            public System.Threading.Tasks.Task<int> Read() => System.Threading.Tasks.Task.FromResult(42);
+            [Synchronized]
+            public System.Threading.Tasks.Task Touch() => System.Threading.Tasks.Task.CompletedTask;
+        }
+
+        [Test]
+        public void Task_Advice_Generates_Closed_Aot_Hints_For_Value_Types_And_Plain_Task()
+        {
+            var hints = ProxyGenerator.AotTypes(typeof(GeneratedProxyTests).Assembly);
+            CollectionAssert.Contains(hints, typeof(System.Threading.Tasks.Task<int>));
+            CollectionAssert.Contains(hints, typeof(System.Threading.Tasks.Task));
+            CollectionAssert.Contains(hints, typeof(MainThreadTaskAotHint<int>));
+            var source = ProxySourceWriter.Write("Game", new Type[0], hints, ProxySourceWriter.PlayerGuard);
+            StringAssert.Contains("TaskAdviceAotHints.Keep<global::System.Int32>();", source);
+            StringAssert.Contains("TaskAdviceAotHints.Keep<global::System.Object>();", source);
+            StringAssert.Contains("MainThreadTaskAotHint<global::System.Int32>(null);", source);
+        }
+
         [Test]
         public void Enum_Keyed_Registries_Beans_Take_Get_An_Aot_Hint()
         {

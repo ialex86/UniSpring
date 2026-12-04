@@ -13,6 +13,7 @@ UniSpring is a Spring-inspired application framework for Unity. Start with the t
 - [Dependency injection](dependency-injection.md)
 - [Lifecycle, events and ticks](lifecycle-events-ticks.md): start and stop hooks, events, the frame loop, profiles
 - [Background computations](background.md): rounds off the main thread, the shared pool and its settings, `[Async]`
+- [Execution infrastructure](execution.md): async locks, shared flights, named queues, main-thread delivery, cancellation and subscription ownership.
 - [Transactions](transactions.md)
 - [Data](data.md): repositories, catalogs, settings, mappers, validators and migrations
 - [Worked example: a minimal transaction store](transaction-store-example.md)

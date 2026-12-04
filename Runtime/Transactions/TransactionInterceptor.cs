@@ -37,12 +37,12 @@ namespace UniSpring.Transactions
             var transaction = m_Transactions.Begin() ?? throw new InvalidOperationException(
                 "ITransactionManager.Begin returned no transaction for " +
                 invocation.TargetMethod.DeclaringType?.FullName + "." + invocation.TargetMethod.Name + ".");
-            return new Scope(transaction, RollbackOnError(invocation.TargetMethod), TransactionSynchronization.Enter());
+            return new AdviceScope(new TransactionBoundaryScope(transaction), RollbackOnError(invocation.TargetMethod));
         }
 
         protected override void Complete(IDisposable scope, Exception error)
         {
-            var transaction = (Scope)scope;
+            var transaction = (AdviceScope)scope;
             if (error != null && transaction.RollbackOnError)
                 transaction.Rollback();
             else
@@ -55,57 +55,20 @@ namespace UniSpring.Transactions
             return attribute != null && attribute.RollbackOnError;
         }
 
-        private sealed class Scope : IDisposable
+        private sealed class AdviceScope : IDisposable
         {
             private readonly ITransaction m_Transaction;
-            private readonly TransactionSynchronization.Boundary m_Boundary;
-            private bool m_Finished;
+            public bool RollbackOnError { get; }
 
-            public Scope(ITransaction transaction, bool rollbackOnError, TransactionSynchronization.Boundary boundary)
+            public AdviceScope(ITransaction transaction, bool rollbackOnError)
             {
                 m_Transaction = transaction;
                 RollbackOnError = rollbackOnError;
-                m_Boundary = boundary;
             }
 
-            public bool RollbackOnError { get; }
-
-            public void Commit()
-            {
-                if (m_Finished)
-                    return;
-                m_Finished = true;
-                try
-                {
-                    m_Transaction.Commit();
-                }
-                catch
-                {
-                    m_Boundary.RolledBack();
-                    throw;
-                }
-            }
-
-            public void Rollback()
-            {
-                if (m_Finished)
-                    return;
-                m_Finished = true;
-                m_Boundary.RolledBack();
-                m_Transaction.Rollback();
-            }
-
-            public void Dispose()
-            {
-                try
-                {
-                    m_Transaction.Dispose();
-                }
-                finally
-                {
-                    m_Boundary.Dispose();
-                }
-            }
+            public void Commit() => m_Transaction.Commit();
+            public void Rollback() => m_Transaction.Rollback();
+            public void Dispose() => m_Transaction.Dispose();
         }
     }
 }

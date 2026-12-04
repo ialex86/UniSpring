@@ -184,8 +184,26 @@ namespace UniSpring.DependencyInjection.Editor
                     {
                         foreach (var method in current.GetMethods(flags))
                         {
-                            if (!method.GetCustomAttributesData().Any(data =>
-                                    data.AttributeType.FullName == "UniSpring.Background.AsyncAttribute"))
+                            var attributes = method.GetCustomAttributesData();
+                            var main = attributes.FirstOrDefault(data => data.AttributeType.FullName == "UniSpring.Background.MainThreadAttribute");
+                            if (main != null || attributes.Any(data => data.AttributeType == typeof(SynchronizedAttribute) ||
+                                    data.AttributeType == typeof(SingleFlightAttribute)))
+                            {
+                                TaskAdviceShape.Validate(method);
+                                var returned = method.ReturnType;
+                                if (!ProxySourceWriter.IsVisible(returned, assembly))
+                                    throw new InvalidOperationException("Task advice result " + returned + " must be visible to " + assembly.GetName().Name);
+                                if (!found.Contains(returned))
+                                    found.Add(returned);
+                                if (main != null)
+                                {
+                                    var argument = returned.IsGenericType ? returned.GetGenericArguments()[0] : typeof(object);
+                                    var hint = main.AttributeType.Assembly.GetType("UniSpring.Background.MainThreadTaskAotHint`1", true).MakeGenericType(argument);
+                                    if (!found.Contains(hint))
+                                        found.Add(hint);
+                                }
+                            }
+                            if (!attributes.Any(data => data.AttributeType.FullName == "UniSpring.Background.AsyncAttribute"))
                                 continue;
                             if (method.ContainsGenericParameters)
                                 throw new InvalidOperationException("[Async] " + type.FullName + "." + method.Name +
@@ -210,7 +228,7 @@ namespace UniSpring.DependencyInjection.Editor
                 }
                 catch (Exception exception)
                 {
-                    if (exception is InvalidOperationException)
+                    if (exception is InvalidOperationException || exception is NotSupportedException)
                         throw;
                     // A type whose members cannot be loaded is no bean either.
                 }

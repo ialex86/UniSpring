@@ -65,6 +65,10 @@ namespace UniSpring.DependencyInjection.Editor
                     if (hint.IsGenericType && hint.GetGenericTypeDefinition().FullName == "UniSpring.Background.Pending`1")
                         text.Append("            global::UniSpring.Background.AsyncAotHints.Keep<")
                             .Append(TypeName(hint.GetGenericArguments()[0])).Append(">();\n");
+                    else if (hint == typeof(System.Threading.Tasks.Task) || hint.IsGenericType &&
+                             hint.GetGenericTypeDefinition() == typeof(System.Threading.Tasks.Task<>))
+                        text.Append("            global::UniSpring.DependencyInjection.TaskAdviceAotHints.Keep<")
+                            .Append(TypeName(hint.IsGenericType ? hint.GetGenericArguments()[0] : typeof(object))).Append(">();\n");
                     else
                         text.Append("            new ").Append(TypeName(hint)).Append("(null);\n");
                 }

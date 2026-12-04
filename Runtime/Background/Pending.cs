@@ -18,6 +18,12 @@ namespace UniSpring.Background
     public sealed class AsyncAttribute : Attribute
     {
         public BackgroundPriority Priority { get; set; } = BackgroundPriority.Normal;
+
+        /// <summary>Optional shared FIFO name. Only one body in that lane runs at a time.</summary>
+        public string Queue { get; set; }
+
+        /// <summary>Use a method-specific FIFO if no explicit Queue is given.</summary>
+        public bool Sequential { get; set; }
     }
 
     /// <summary>The ways to make a <see cref="Pending{T}"/> that is already through: what an [Async] method returns.</summary>

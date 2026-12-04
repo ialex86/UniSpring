@@ -197,6 +197,15 @@ namespace UniSpring.DependencyInjection
                             "give the other interceptor an order after AsyncInterceptor (-10000).");
             }
 
+            for (var index = 0; index < chain.Count; index++)
+            {
+                if (!(chain[index] is TaskInterceptor))
+                    continue;
+                for (var before = 0; before < index; before++)
+                    if (chain[before] is ScopeInterceptor)
+                        throw new NotSupportedException("UniSpring DI: deferred task advice must precede scope advice on " + targetMethod);
+            }
+
             return chain.ToArray();
         }
 

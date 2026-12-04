@@ -47,6 +47,12 @@ namespace UniSpring.Background
                 throw new NotSupportedException(
                     "[Async] " + targetMethod.DeclaringType?.FullName + "." + targetMethod.Name +
                     " must return Pending<T>: its caller gets the result later.");
+            // Validate during bean creation, not after the first request was submitted.
+            var attribute = targetMethod.GetCustomAttribute<AsyncAttribute>(true);
+            if (attribute.Queue != null && string.IsNullOrWhiteSpace(attribute.Queue))
+                throw new ArgumentException("[Async] Queue must be a non-empty name: " + targetMethod);
+            if (!Enum.IsDefined(typeof(BackgroundPriority), attribute.Priority))
+                throw new ArgumentOutOfRangeException(nameof(attribute.Priority));
             return true;
         }
 
@@ -54,7 +60,12 @@ namespace UniSpring.Background
         {
             var plan = m_Plans.GetOrAdd(invocation.TargetMethod, MakePlan);
             var call = (AsyncCall)Activator.CreateInstance(plan.CallType, true);
-            var pending = call.Begin(m_Shared, invocation);
+            var pending = call.Begin(m_Shared, invocation, plan.Queue != null);
+            if (plan.Queue != null)
+            {
+                m_Shared.SubmitSerial(plan.Queue, call, (Pending)pending, plan.Priority);
+                return pending;
+            }
             bool inline;
             if (!m_Shared.Admit(call, (Pending)pending, plan.Priority, out inline))
                 call.Dropped();
@@ -66,8 +77,14 @@ namespace UniSpring.Background
         private static Plan MakePlan(MethodInfo targetMethod)
         {
             var attribute = (AsyncAttribute)Attribute.GetCustomAttribute(targetMethod, typeof(AsyncAttribute), true);
+            var queue = attribute?.Queue;
+            if (queue != null && string.IsNullOrWhiteSpace(queue))
+                throw new ArgumentException("[Async] Queue must be a non-empty name: " + targetMethod);
+            if (queue == null && attribute != null && attribute.Sequential)
+                queue = "method:" + targetMethod.DeclaringType.AssemblyQualifiedName + ":" + targetMethod;
             return new Plan
             {
+                Queue = queue,
                 CallType = typeof(AsyncCall<>).MakeGenericType(ResultOf(targetMethod.ReturnType)),
                 Priority = attribute != null ? attribute.Priority : BackgroundPriority.Normal
             };
@@ -83,6 +100,7 @@ namespace UniSpring.Background
         {
             public Type CallType;
             public BackgroundPriority Priority;
+            public string Queue;
         }
     }
 }
@@ -95,7 +113,7 @@ namespace UniSpring.Background.Internal
     /// <summary>One [Async] call on its way through the pool.</summary>
     internal abstract class AsyncCall : IPoolWork
     {
-        public abstract object Begin(BackgroundShared shared, IMethodInvocation invocation);
+        public abstract object Begin(BackgroundShared shared, IMethodInvocation invocation, bool sequential = false);
 
         public abstract void Run(int worker);
 
@@ -107,9 +125,11 @@ namespace UniSpring.Background.Internal
     {
         private Pending<T> m_Pending;
         private IMethodInvocation m_Invocation;
+        private bool m_Sequential;
 
-        public override object Begin(BackgroundShared shared, IMethodInvocation invocation)
+        public override object Begin(BackgroundShared shared, IMethodInvocation invocation, bool sequential = false)
         {
+            m_Sequential = sequential;
             m_Invocation = invocation;
             m_Pending = new Pending<T>(shared);
             return m_Pending;
@@ -123,7 +143,11 @@ namespace UniSpring.Background.Internal
                 return;
             try
             {
-                m_Pending.Follow((Pending<T>)invocation.Proceed());
+                var inner = (Pending<T>)invocation.Proceed();
+                if (m_Sequential && inner != null && !inner.IsDone && !inner.IsDiscarded)
+                    throw new InvalidOperationException("A sequential [Async] body must return a completed Pending; " +
+                        "waiting for another queued call can deadlock the lane.");
+                m_Pending.Follow(inner);
             }
             catch (Exception exception)
             {

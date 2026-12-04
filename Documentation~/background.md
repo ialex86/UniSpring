@@ -347,3 +347,5 @@ under test where it asks for those interfaces.
   harness.
 - IL2CPP: the buffers are made by reflection — the generated `link.xml` keeps
   them, and `[Async]` needs the generated proxies. See [IL2CPP](il2cpp.md).
+
+See [execution infrastructure](execution.md) for named FIFO queues and the main-thread dispatcher.

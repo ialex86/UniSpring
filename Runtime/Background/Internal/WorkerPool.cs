@@ -312,7 +312,12 @@ namespace UniSpring.Background.Internal
                     Name = "UniSpring background " + slot,
                     Priority = m_Priority
                 };
-                thread.Start(slot);
+                // A worker must not inherit a submitter's ambient transaction or other AsyncLocal state.
+                if (ExecutionContext.IsFlowSuppressed())
+                    thread.Start(slot);
+                else
+                    using (ExecutionContext.SuppressFlow())
+                        thread.Start(slot);
             }
         }
 

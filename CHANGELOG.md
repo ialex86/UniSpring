@@ -4,6 +4,20 @@ All notable changes to this package are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Execution: async and keyed locks, in-flight task deduplication, `[Synchronized]` and `[SingleFlight]` advice.
+- Background: named FIFO lanes for `[Async]` and `IBackgroundQueue`, main-thread dispatcher and `[MainThread]` Task advice using the existing delivery budget.
+- Lifecycle: owned cancellation scopes, latest-request invalidation, keyed subscriptions and composite subscription ownership.
+- Transactions: synchronization-aware explicit transaction scope and `AfterRollback` callbacks.
+- IL2CPP: generated closed Task advice hints and additional player smoke coverage.
+
+### Fixed
+
+- Background workers start without inheriting the submitting flow's ExecutionContext.
+
 ## [0.5.2] - 2026-12-03
 
 ### Fixed

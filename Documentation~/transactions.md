@@ -157,3 +157,5 @@ automatically. If you build a container from an explicit assembly list, add
 | `ITransaction.Rollback()` | Discard the held changes |
 | `ITransaction.Dispose()` | Release the transaction; does not commit |
 | `TransactionalAttribute.RollbackOnError` | Roll back instead of committing on a throw |
+
+See [execution infrastructure](execution.md#explicit-transaction-lifecycle) for `BeginScope` and `AfterRollback`.

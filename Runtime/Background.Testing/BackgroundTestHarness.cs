@@ -40,6 +40,10 @@ namespace UniSpring.Background.Testing
 
         public IBackgroundStats Stats => m_Scheduler;
 
+        public IBackgroundQueue Queue => new BackgroundQueue(m_Shared);
+
+        public IMainThreadDispatcher MainThread => new MainThreadDispatcher(m_Shared);
+
         /// <summary>The clock the scheduler sees, real seconds.</summary>
         public double Now
         {

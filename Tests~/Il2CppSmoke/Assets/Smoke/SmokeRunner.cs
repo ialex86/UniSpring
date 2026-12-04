@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Threading.Tasks;
 using ShopExample;
 using UniSpring.Data;
 using UniSpring.DependencyInjection;
@@ -20,6 +21,11 @@ namespace UniSpringSmoke
         private IEnumerator Start()
         {
             var asyncComplete = 0;
+            Task<int> firstTask = null;
+            Task<SmokeOther> mainTask = null;
+            Task plainTask = null;
+            Pending<object> dispatched = null;
+            Pending<object> barrier = null;
             var asyncMainThread = System.Threading.Thread.CurrentThread.ManagedThreadId;
             try
             {
@@ -82,6 +88,16 @@ namespace UniSpringSmoke
                     asyncComplete++;
                 });
                 asyncService.Build("discard").Then(result => m_Failures.Add("discarded callback ran")).Discard();
+                var taskService = RuntimeContext.Get<ITaskSmoke>();
+                Check("task advice service is generated proxy", taskService is GeneratedProxy);
+                var gate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                firstTask = taskService.Compute("same", gate.Task);
+                Check("single flight shares in-flight result", ReferenceEquals(firstTask, taskService.Compute("same", gate.Task)));
+                gate.SetResult(true);
+                plainTask = taskService.Plain();
+                var queue = RuntimeContext.Get<IBackgroundQueue>();
+                dispatched = queue.Enqueue("smoke", () => { mainTask = taskService.OnMain(); });
+                barrier = queue.Barrier("smoke");
                 RuntimeContext.Get<IBackgroundSettings>().Apply(new BackgroundSettings { mode = BackgroundSettings.ModeInline });
                 asyncService.Build("inline").Then(result =>
                 {
@@ -99,6 +115,14 @@ namespace UniSpringSmoke
             for (var frame = 0; frame < 120 && asyncComplete < 5; frame++)
                 yield return null;
             Check("[Async] callbacks completed", asyncComplete == 5);
+            for (var frame = 0; frame < 120 && (firstTask == null || !firstTask.IsCompleted ||
+                 dispatched == null || !dispatched.IsDone || barrier == null || !barrier.IsDone ||
+                 mainTask == null || !mainTask.IsCompleted || plainTask == null || !plainTask.IsCompleted); frame++)
+                yield return null;
+            Check("task value result and transaction", firstTask != null && firstTask.Status == TaskStatus.RanToCompletion && firstTask.Result == 42);
+            Check("named queue barrier", dispatched != null && dispatched.TryTake(out _) && barrier != null && barrier.TryTake(out _));
+            Check("main thread advice and external reference result", mainTask != null && mainTask.Status == TaskStatus.RanToCompletion && mainTask.Result.Value == asyncMainThread);
+            Check("plain task advice", plainTask != null && plainTask.Status == TaskStatus.RanToCompletion);
             try
             {
                 var counters = RuntimeContext.Get<SmokeCounters>();

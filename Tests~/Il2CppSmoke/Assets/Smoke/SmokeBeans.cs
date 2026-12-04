@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
 using UniSpring.DependencyInjection;
 using UniSpring.Background;
 using UniSpring.Transactions;
@@ -32,6 +34,36 @@ namespace UniSpringSmoke
         [Async]
         [Transactional(RollbackOnError = true)]
         public Pending<SmokeResult> Throw() => throw new InvalidOperationException("expected transactional failure");
+    }
+
+    public interface ITaskSmoke
+    {
+        Task<int> Compute(string key, Task gate);
+        Task<SmokeOther> OnMain();
+        Task Plain();
+    }
+
+    [Service]
+    public sealed class TaskSmoke : ITaskSmoke
+    {
+        [SingleFlight(Key = "key")]
+        [Synchronized(Key = "key")]
+        [Transactional(RollbackOnError = true)]
+        public async Task<int> Compute(string key, Task gate)
+        {
+            if (!TransactionSynchronization.IsActive)
+                throw new InvalidOperationException("transaction missing");
+            await gate.ConfigureAwait(false);
+            if (!TransactionSynchronization.IsActive)
+                throw new InvalidOperationException("transaction closed early");
+            return 42;
+        }
+
+        [MainThread]
+        public Task<SmokeOther> OnMain() => Task.FromResult(new SmokeOther { Value = Thread.CurrentThread.ManagedThreadId });
+
+        [Synchronized]
+        public Task Plain() => Task.CompletedTask;
     }
 
     public enum SmokeKind

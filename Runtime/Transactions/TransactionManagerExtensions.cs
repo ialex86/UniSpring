@@ -13,6 +13,11 @@ namespace UniSpring.Transactions
     /// </summary>
     public static class TransactionManagerExtensions
     {
+        /// <summary>Opens a synchronization-aware explicit transaction scope. Call Commit only after success;
+        /// disposing an unfinished scope rolls back. Use Run/RunAsync for commit-on-error policy.</summary>
+        public static ITransaction BeginScope(this ITransactionManager transactions)
+            => new TransactionBoundaryScope(Begin(transactions));
+
         public static void Run(this ITransactionManager transactions, Action work, bool rollbackOnError = false)
         {
             if (work == null)
