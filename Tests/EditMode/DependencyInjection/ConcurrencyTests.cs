@@ -86,6 +86,27 @@ namespace UniSpring.DependencyInjection.Tests
             }
         }
 
+        [Test]
+        public void Flights_Preserve_A_Faulted_OperationCanceledException_And_All_Faults()
+        {
+            using (var flights = new SingleFlight<string, int>())
+            {
+                var gate = Gate();
+                var first = flights.Run("a", () => gate.Task);
+                var second = flights.Run("a", () => throw new AssertionException("duplicate body"));
+                var cancelledAsFault = new OperationCanceledException("fault, not cancellation");
+                var otherFault = new InvalidOperationException("another fault");
+                gate.SetException(new Exception[] { cancelledAsFault, otherFault });
+
+                Assert.Catch<OperationCanceledException>(() => first.GetAwaiter().GetResult());
+                Assert.AreSame(first, second);
+                Assert.IsTrue(first.IsFaulted);
+                Assert.IsFalse(first.IsCanceled);
+                CollectionAssert.AreEqual(new Exception[] { cancelledAsFault, otherFault }, first.Exception.InnerExceptions);
+                Assert.AreEqual(7, flights.Run("a", () => Task.FromResult(7)).GetAwaiter().GetResult());
+            }
+        }
+
         public interface IProbe
         {
             Task<int> Write(string key, Task<int> gate, CancellationToken cancellation = default);

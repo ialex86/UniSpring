@@ -7,7 +7,7 @@ using System.Threading.Tasks;
 
 namespace UniSpring.DependencyInjection
 {
-    /// <summary>Serializes Task methods on a bean by the named argument (or the entire bean when null).
+    /// <summary>Serializes Task methods on a bean by the named argument (or the shared unkeyed group when null).
     /// Acquisition precedes transaction advice. Keys are shared across methods of the same bean.
     /// No blocking or implicit thread switch. Do not recursively acquire the same key.</summary>
     [AttributeUsage(AttributeTargets.Method, Inherited = true)]
@@ -79,7 +79,7 @@ namespace UniSpring.DependencyInjection
             }
         }
 
-        internal static void Keep<T>() => new SynchronizedInterceptor().Run<T>(null, null);
+        internal static void Keep<T>() => _ = new SynchronizedInterceptor().Run<T>(null, null);
 
         public void Start() { }
         public void Stop() => m_Locks.Dispose();

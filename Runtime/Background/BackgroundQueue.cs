@@ -30,8 +30,7 @@ namespace UniSpring.Background
         {
             if (work == null)
                 throw new ArgumentNullException(nameof(work));
-            if (typeof(Task).IsAssignableFrom(typeof(T)) || typeof(Pending).IsAssignableFrom(typeof(T)) ||
-                typeof(T).GetMethod("GetAwaiter", Type.EmptyTypes) != null)
+            if (IsDeferredResult(typeof(T)))
                 throw new ArgumentException("A sequential background body must return its finished result, not an awaitable.", nameof(work));
             if ((int)priority < (int)BackgroundPriority.High || (int)priority > (int)BackgroundPriority.Low)
                 throw new ArgumentOutOfRangeException(nameof(priority));
@@ -53,6 +52,11 @@ namespace UniSpring.Background
 
         public Pending<object> Barrier(string queue) => Enqueue<object>(queue, () => null);
 
+        private static bool IsDeferredResult(Type type)
+            => typeof(Task).IsAssignableFrom(type) || typeof(Pending).IsAssignableFrom(type) ||
+               type == typeof(ValueTask) || (type.IsGenericType && type.GetGenericTypeDefinition() == typeof(ValueTask<>)) ||
+               type.GetMethod("GetAwaiter", Type.EmptyTypes) != null;
+
         private sealed class Work<T> : IPoolWork where T : class
         {
             private readonly Pending<T> m_Result;
@@ -73,7 +77,12 @@ namespace UniSpring.Background
                 try
                 {
                     m_Cancellation.ThrowIfCancellationRequested();
-                    m_Result.Complete(body());
+                    var value = body();
+                    // A caller can erase an awaitable's type by returning object or an interface.
+                    // This cannot undo work already started by a body, but must not report it as success.
+                    if (value != null && value.GetType() != typeof(T) && IsDeferredResult(value.GetType()))
+                        throw new InvalidOperationException("A sequential background body returned an awaitable instead of a finished result.");
+                    m_Result.Complete(value);
                 }
                 catch (Exception error) { m_Result.Fail(error); }
             }

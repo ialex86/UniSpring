@@ -38,13 +38,22 @@ namespace UniSpring.DependencyInjection
         private async Task RunFirst(TKey key, Func<Task<TResult>> work, TaskCompletionSource<TResult> completion)
         {
             TResult result = default;
+            Task<TResult> task = null;
             Exception failure = null;
-            try { result = await (work() ?? throw new InvalidOperationException("The flight returned no task.")).ConfigureAwait(false); }
+            try
+            {
+                task = work() ?? throw new InvalidOperationException("The flight returned no task.");
+                result = await task.ConfigureAwait(false);
+            }
             catch (Exception error) { failure = error; }
             lock (m_Gate)
             {
+                // Preserve the underlying Task's status and all its failures. Await alone would
+                // turn a faulted OperationCanceledException into cancellation and lose other faults.
                 // No user continuation runs under this gate.
-                if (failure is OperationCanceledException cancelled)
+                if (task != null && task.IsFaulted)
+                    completion.TrySetException(task.Exception.InnerExceptions);
+                else if (failure is OperationCanceledException cancelled)
                     completion.TrySetCanceled(cancelled.CancellationToken);
                 else if (failure != null)
                     completion.TrySetException(failure);

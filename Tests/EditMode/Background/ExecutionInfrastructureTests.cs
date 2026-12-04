@@ -74,6 +74,51 @@ namespace UniSpring.Background.Tests
             }
         }
 
+        [TestCase("task")]
+        [TestCase("pending")]
+        [TestCase("value-task")]
+        public void Queue_Rejects_Boxed_Awaitables_Without_Poisoning_The_Lane(string shape)
+        {
+            using (var harness = new BackgroundTestHarness())
+            {
+                object value = Task.FromResult(1);
+                if (shape == "pending")
+                    value = Pending.Of("result");
+                if (shape == "value-task")
+                    value = new ValueTask<int>(1);
+
+                var rejected = harness.Queue.Enqueue<object>("save", () => value);
+                Assert.IsTrue(rejected.IsDone);
+                Assert.IsInstanceOf<InvalidOperationException>(rejected.Failure);
+                Assert.IsFalse(rejected.TryTake(out _));
+
+                var next = harness.Queue.Enqueue<object>("save", () => "finished");
+                Assert.IsTrue(next.TryTake(out var result));
+                Assert.AreEqual("finished", result);
+                harness.Pump();
+            }
+        }
+
+        [Test]
+        public void Dispatcher_Rejects_Async_Void_In_A_Multicast_Action_Before_Any_Body_Runs()
+        {
+            using (var harness = new BackgroundTestHarness())
+            {
+                var calls = 0;
+                Action callback = () => calls++;
+                callback += async () =>
+                {
+                    calls++;
+                    await Task.CompletedTask;
+                };
+
+                Assert.Throws<ArgumentException>(() => harness.MainThread.InvokeAsync(callback));
+                Assert.AreEqual(0, calls);
+                harness.MainThread.InvokeAsync((Action)(() => calls++)).GetAwaiter().GetResult();
+                Assert.AreEqual(1, calls);
+            }
+        }
+
         [Test]
         public void Queue_Cancellation_And_Stop_Do_Not_Run_Waiting_Bodies()
         {

@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Collections.Concurrent;
 using System.Threading;
 using System.Threading.Tasks;
@@ -30,6 +31,9 @@ namespace UniSpring.Background
         {
             if (action == null)
                 throw new ArgumentNullException(nameof(action));
+            foreach (var callback in action.GetInvocationList())
+                if (callback.Method.IsDefined(typeof(AsyncStateMachineAttribute), false))
+                    throw new ArgumentException("Async void is not a synchronous main-thread callback.", nameof(action));
             return InvokeAsync<object>(() => { action(); return null; }, cancellationToken);
         }
 

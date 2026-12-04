@@ -4,19 +4,44 @@ All notable changes to this package are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.6.0] - 2026-12-04
 
 ### Added
+- AsyncLock and KeyedLock for coordinated execution
+- Synchronized attribute for method-level synchronization
+- SingleFlight for in-flight deduplication of async operations
+- Sequential and named background queues with proper handling
+- MainThreadDispatcher and MainThread attribute for main thread delivery
+- AsyncScope and LatestOperation for managing async operations
+- KeyedSubscriptions and SubscriptionScope for subscription management
+- Transaction lifecycle extensions
 
-- Execution: async and keyed locks, in-flight task deduplication, `[Synchronized]` and `[SingleFlight]` advice.
-- Background: named FIFO lanes for `[Async]` and `IBackgroundQueue`, main-thread dispatcher and `[MainThread]` Task advice using the existing delivery budget.
-- Lifecycle: owned cancellation scopes, latest-request invalidation, keyed subscriptions and composite subscription ownership.
-- Transactions: synchronization-aware explicit transaction scope and `AfterRollback` callbacks.
-- IL2CPP: generated closed Task advice hints and additional player smoke coverage.
+### Fixed
+- Background workers start without inheriting the submitting flow's ExecutionContext.
+- Execution: preserve the original task fault status and all exceptions in `SingleFlight`; reject async-void dispatcher actions and boxed awaitables in sequential queue results.
+- Clarify that unkeyed synchronized methods share their own group, not a lock covering every explicitly keyed method.
+
+## [0.5.2] - 2026-12-03
 
 ### Fixed
 
-- Background workers start without inheriting the submitting flow's ExecutionContext.
+- Background: completed Unity jobs transfer native-container ownership with `Complete` before Apply, reuse or release; removed rounds never apply. Late rounds release on a later main-thread PlayerLoop step after shutdown.
+- Background: shutdown closes `[Async]` admission and delivery before waiting, cancels outstanding results without callbacks on a stopped container, and uses one timeout across the stop phases. Queued chunk copies can be withdrawn without releasing running worker contexts.
+- Background: a target cannot be registered while its earlier round retires. Priority queues reserve turns for all three levels; frame maintenance and pending deliveries use a soft budget.
+- IL2CPP: editor-generated AOT hints compile closed `[Async]` result factories for user types; the macOS high-stripping player smoke exercises the proxy and two result types, including one from another asmdef.
+- Background: `[Async]` is ordered outside scope/transaction advice so the boundary covers the body on its execution thread; an incompatible earlier custom scope interceptor is rejected. Reentrant and shutdown callback paths release queued references without allocations on the common single-callback delivery path.
+- Background: completed one-off jobs and retired computations use FIFO queues instead of per-item front removal. Real EditMode-driven Play sessions with Domain Reload disabled and deterministic 120,000-operation stress runs exercise shutdown/reinitialization.
+
+- Background: reentrant shutdown defers release until Gather/Compute/Schedule/Apply returns; nested Pending results publish their terminal state independently of callback delivery, with atomic linking and cycle detection.
+
+### Changed
+
+- Background: an idle scheduler no longer reads the clock, copies the stepping list or touches the delivery queue; the frame budget is converted once per settings change rather than on every step.
+
+### Removed
+
+- Background: the `applyBudgetMs` alias (`frameBudgetMs` is the only setting).
+- Logging: file-name-only level keys and automatic stripping of legacy hand-written source prefixes; use full source/scope keys and pass an unprefixed message body.
 
 ## [0.5.2] - 2026-12-03
 

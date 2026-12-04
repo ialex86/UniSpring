@@ -66,7 +66,7 @@ Add the package to `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.5.2"
+    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.6.0"
   }
 }
 ```
