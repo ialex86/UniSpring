@@ -38,6 +38,8 @@ Application architecture for Unity: dependency injection, lifecycle, events, gam
 - Lifecycle hooks, application events (with after-commit delivery), beans
   ticked by the player loop without MonoBehaviour hosts, and profiles.
 - Declarative transactions with `[Transactional]` and `ITransactionManager`.
+- Declarative caching with `[Cacheable]` and `[CacheEvict]` for plain, `Task<T>` and `Pending<T>` results;
+  named caches, an in-memory LRU by default and custom caches as beans ([caching](Documentation~/caching.md)).
 - Spring Data-style repositories with derived equality queries, mappers, validators and migrations; file and in-memory stores.
 - Read-only content catalogs and typed settings bound to `Resources` (or a custom resource source).
 - Background file writes, checksums, backups and journal-based recovery. Logical commit is not disk durability; see the [storage guarantees](Documentation~/data.md#filedocumentstore).
@@ -66,7 +68,7 @@ Add the package to `Packages/manifest.json`:
 ```json
 {
   "dependencies": {
-    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.6.1"
+    "com.ialex86.unispring": "https://github.com/ialex86/UniSpring.git#v0.7.0"
   }
 }
 ```

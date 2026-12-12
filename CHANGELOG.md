@@ -4,6 +4,29 @@ All notable changes to this package are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and the project follows [Semantic Versioning](https://semver.org/).
 
+## [0.7.0] - 2026-12-12
+
+### Added
+- `UniSpring.Caching`: Spring-style `[Cacheable]` and `[CacheEvict]` advice for plain, `Task<T>` and
+  `Pending<T>` results, with argument keys (`Key`/`Keys`), `Sync` sharing of a miss, `AllEntries` and
+  `BeforeInvocation`.
+- `ICache`, `ICacheManager` and `MemoryCache` (thread-safe LRU with `OnRemoved`); `ICache` beans are named
+  caches, other names get a `MemoryCache`.
+- IL2CPP: generated AOT hints for cached `Task<T>` and `Pending<T>` results; `link.xml` keeps
+  `UniSpring.Caching`.
+- Caching documentation and EditMode tests.
+
+### Changed
+- `Pending<T>` gained internal end hooks, sharing and already-done results delivered by the scheduler, used by
+  the caching advice; calls without caching behave as before.
+
+### Verification
+- Unity 6000.6.6f1, EditMode in a host project (NoLegal): Caching 14/14, Background 127 passed and 1 skipped
+  (as before). In that host two `GeneratedProxyTests` that compile an assembly in the editor failed with an
+  editor-internal `InvalidOperationException` from `EditorCompilation.IsAnyAssemblyBuilderCompiling`, unrelated to
+  caching; the package's own `Tests~/run-tests.sh` was not run.
+- IL2CPP smoke not run for this release.
+
 ## [0.6.1] - 2026-12-04
 
 ### Fixed

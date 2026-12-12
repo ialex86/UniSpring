@@ -1,0 +1,26 @@
+{
+    "name": "UniSpring.Caching.Tests",
+    "rootNamespace": "UniSpring.Caching.Tests",
+    "references": [
+        "UniSpring.Caching",
+        "UniSpring.DependencyInjection",
+        "UniSpring.DependencyInjection.Editor",
+        "UniSpring.Background",
+        "UniSpring.Logging",
+        "UnityEngine.TestRunner",
+        "UnityEditor.TestRunner"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "UNITY_INCLUDE_TESTS"
+    ],
+    "versionDefines": [],
+    "noEngineReferences": false
+}

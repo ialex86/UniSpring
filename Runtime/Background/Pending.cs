@@ -86,6 +86,7 @@ namespace UniSpring.Background
         private bool m_Observed;
         private bool m_Delivered;
         private Pending<T> m_Following;
+        private Action<T, bool> m_Ended;
 
         internal Pending(BackgroundShared shared)
         {
@@ -201,10 +202,13 @@ namespace UniSpring.Background
         {
             Pending<T> inner;
             List<Pending<T>> followers;
+            Action<T, bool> ended;
             lock (m_Lock)
             {
                 if (m_State == Dropped || m_State == Broken && m_Failure is OperationCanceledException)
                     return;
+                ended = m_State == Waiting ? m_Ended : null;
+                m_Ended = null;
                 m_State = Dropped;
                 m_Value = null;
                 m_Failure = null;
@@ -215,6 +219,7 @@ namespace UniSpring.Background
                 m_Followers = null;
             }
             inner?.Detach(this);
+            Ended(ended, null, false);
             if (m_Shared != null)
             {
                 m_Shared.Finished(this);
@@ -255,6 +260,7 @@ namespace UniSpring.Background
         private bool TryFinish(T value, Exception failure, out List<Pending<T>> followers)
         {
             Pending<T> inner;
+            Action<T, bool> ended;
             lock (m_Lock)
             {
                 followers = null;
@@ -263,6 +269,8 @@ namespace UniSpring.Background
                 m_Value = value;
                 m_Failure = failure;
                 m_State = failure == null ? Done : Broken;
+                ended = m_Ended;
+                m_Ended = null;
                 inner = m_Following;
                 m_Following = null;
                 followers = m_Followers;
@@ -271,6 +279,7 @@ namespace UniSpring.Background
                     m_Observed = true;
             }
             inner?.Detach(this);
+            Ended(ended, value, failure == null);
             return true;
         }
 
@@ -318,10 +327,12 @@ namespace UniSpring.Background
             Pending<T> inner;
             List<Pending<T>> followers;
             Exception failure;
+            Action<T, bool> ended = null;
             lock (m_Lock)
             {
                 if (m_State == Waiting)
                 {
+                    ended = m_Ended;
                     m_State = Broken;
                     m_Failure = new OperationCanceledException("UniSpring Background: the container stopped.");
                 }
@@ -333,10 +344,82 @@ namespace UniSpring.Background
                 followers = m_Followers;
                 m_Followers = null;
                 failure = m_Failure;
+                m_Ended = null;
             }
             inner?.Detach(this);
+            Ended(ended, null, false);
             if (followers != null)
                 PublishFollowers(followers, null, failure, false);
+        }
+
+        /// <summary>
+        /// For the package's own advice (caching): <paramref name="ended"/> is called once, with the value and true
+        /// when the work ends with a result, or with null and false when it fails, is cancelled or discarded.
+        /// It runs on the thread that ends the work (or here, when the work has ended) and not on the main thread;
+        /// it is no delivery and does not observe a failure. It must be short.
+        /// </summary>
+        internal void WhenEnded(Action<T, bool> ended)
+        {
+            if (ended == null)
+                throw new ArgumentNullException(nameof(ended));
+            T value;
+            bool done;
+            lock (m_Lock)
+            {
+                if (m_State == Waiting)
+                {
+                    m_Ended += ended;
+                    return;
+                }
+                done = m_State == Done;
+                value = done ? m_Value : null;
+            }
+            Ended(ended, value, done);
+        }
+
+        /// <summary>
+        /// A new result that ends as this one ends and is delivered through the same scheduler. Several callers can
+        /// share one piece of work this way: the <see cref="Discard"/> of one of them leaves the work and the others.
+        /// </summary>
+        internal Pending<T> Share()
+        {
+            var shared = new Pending<T>(m_Shared);
+            shared.Follow(this);
+            return shared;
+        }
+
+        /// <summary>
+        /// A result that is there already but, unlike <see cref="Pending.Of{T}"/>, is delivered as work's results
+        /// are: by the scheduler's step on the main thread (never inside <see cref="Then"/>), and not after the
+        /// container stopped. For advice that answers a call without running it (a cache hit).
+        /// </summary>
+        internal static Pending<T> Completed(BackgroundShared shared, T value)
+        {
+            var pending = new Pending<T>(shared);
+            pending.Complete(value);
+            return pending;
+        }
+
+        /// <summary>A failure of this result is someone's: its followers carry it to their callers (no "nothing caught it" log for this one).</summary>
+        internal void MarkObserved()
+        {
+            lock (m_Lock)
+                m_Observed = true;
+        }
+
+        private static void Ended(Action<T, bool> ended, T value, bool done)
+        {
+            if (ended == null)
+                return;
+            // each hook on its own: one that throws does not keep the others from running
+            foreach (var hook in ended.GetInvocationList())
+            {
+                try { ((Action<T, bool>)hook)(value, done); }
+                catch (Exception exception)
+                {
+                    GameLog.Error("Background: an end hook of a result failed.", exception);
+                }
+            }
         }
 
         /// <summary>The work will never run: ends as a failure with an <see cref="OperationCanceledException"/>.</summary>

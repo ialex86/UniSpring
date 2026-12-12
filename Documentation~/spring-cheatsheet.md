@@ -21,6 +21,8 @@ UniSpring borrows application composition conventions from Spring, not its entir
 | `@Transactional` | `[Transactional]` | Mono, interface proxy, rolls back on exception by default |
 | `TransactionTemplate` (conceptually) | `ITransactionManager.Run` / `RunAsync` | Explicit boundaries, no runtime advice needed |
 | `@Scheduled(fixedDelay = …)` | `[Background(Every = …)]` | Rounds: gather on the main thread, compute on the pool, apply on a later frame; never two rounds at once |
+| `@Cacheable`, `@CacheEvict` | `[Cacheable]`, `[CacheEvict]` | Interface proxy; plain, `Task<T>` and `Pending<T>` results; `Sync` shares a miss |
+| `Cache`, `CacheManager` | `ICache`, `ICacheManager`, `MemoryCache` | Unknown names get an LRU `MemoryCache`; an `ICache` bean is a named cache |
 | `@Async`, `Future` | `[Async]`, `Pending<T>` | Interface proxy; `Then` / `Catch` run on the main thread; not for per-frame calls |
 | `TaskExecutor` | The background pool, `BackgroundSettings` | One pool for every computation, resized while the game runs |
 | Spring Data repositories | `[Repository]`, `IRepository<T>`, `IDocument<T>` | Run-time proxies on Mono, generated ones on IL2CPP; in-memory equality scans, no SQL/ORM |

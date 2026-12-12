@@ -240,6 +240,24 @@ namespace UniSpring.DependencyInjection.Editor
                                         found.Add(hint);
                                 }
                             }
+                            var caching = attributes.FirstOrDefault(data =>
+                                data.AttributeType.FullName == "UniSpring.Caching.CacheableAttribute" ||
+                                data.AttributeType.FullName == "UniSpring.Caching.CacheEvictAttribute");
+                            if (caching != null && !method.ContainsGenericParameters && method.ReturnType.IsGenericType)
+                            {
+                                var cachedResult = method.ReturnType;
+                                var definition = cachedResult.GetGenericTypeDefinition();
+                                var hintName = definition == typeof(System.Threading.Tasks.Task<>) ? "UniSpring.Caching.CacheTaskAotHint`1" :
+                                    definition.FullName == "UniSpring.Background.Pending`1" ? "UniSpring.Caching.CachePendingAotHint`1" : null;
+                                if (hintName != null)
+                                {
+                                    if (!ProxySourceWriter.IsVisible(cachedResult, assembly))
+                                        throw new InvalidOperationException("Cached result " + cachedResult + " must be visible to " + assembly.GetName().Name);
+                                    var cacheHint = caching.AttributeType.Assembly.GetType(hintName, true).MakeGenericType(cachedResult.GetGenericArguments());
+                                    if (!found.Contains(cacheHint))
+                                        found.Add(cacheHint);
+                                }
+                            }
                             if (!attributes.Any(data => data.AttributeType.FullName == "UniSpring.Background.AsyncAttribute"))
                                 continue;
                             if (method.ContainsGenericParameters)

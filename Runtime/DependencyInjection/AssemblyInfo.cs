@@ -8,3 +8,5 @@ using System.Runtime.CompilerServices;
 [assembly: InternalsVisibleTo("UniSpring.Background")]
 [assembly: InternalsVisibleTo("UniSpring.Background.Tests")]
 [assembly: InternalsVisibleTo("UniSpring.Transactions")]
+[assembly: InternalsVisibleTo("UniSpring.Caching")]
+[assembly: InternalsVisibleTo("UniSpring.Caching.Tests")]
