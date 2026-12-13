@@ -39,4 +39,24 @@ Tests~/run-tests.sh /path/to/Unity
 
 The script uses a temporary host project and writes `TestResults/editmode.xml`. In a consuming project, use Unity Test Runner for its own EditMode and PlayMode assemblies. Do not assume the package script runs PlayMode or builds a player. Report the commit, Unity version, target, scripting backend, stripping level, exact test command and pass/fail/skip counts separately.
 
-The [IL2CPP guide](il2cpp.md) lists proxy restrictions. EditMode tests compile and run the generated proxies in the editor, and `Tests~/il2cpp-smoke.sh` builds and runs a macOS IL2CPP player of the shop sample; other targets still need their own build.
+The [IL2CPP guide](il2cpp.md) lists proxy restrictions. EditMode tests compile and run the generated proxies in the editor.
+
+## macOS IL2CPP end-to-end test
+
+With the Mac IL2CPP module and Xcode tools installed:
+
+```sh
+Tests~/il2cpp-smoke.sh /path/to/Unity
+```
+
+The script creates a disposable host in `.ci/Il2CppSmoke`, copies Persistent Shop and the test fixtures, generates proxies, then builds in a fresh editor process. It verifies **IL2CPP + High stripping** before building and checks `ENABLE_IL2CPP` in the player. The same binary runs twice, with a private save root inside the host.
+
+| Area | Player checks |
+| --- | --- |
+| DI and Unity | Profiles, primary and collection injection, component families, Awake and PostConstruct, scene unload, transient instances, module boundaries, enum strategies, lifecycle and all three tick phases |
+| Advice and caching | Generated proxies, custom interception, plain, Task and Pending cache hits, eviction, custom LRU, cross-assembly result types |
+| Background and execution | Pool and inline delivery, parallel and per-element rounds, Unity jobs, queue overflow policies and barriers, locks, shared flights, cancellation, main-thread dispatch and shutdown |
+| Data, events and configuration | JSON and ScriptableObject settings, logging resource and sink, catalog and repository queries, mapping, validation, in-memory and file transactions, rollback after writes, after-commit events, migration replay |
+| Cold restart | Purchase and migration state survive process exit. The script corrupts two fixture files between launches. The second process checks backup fallback, overwrite protection, explicit recovery, deletion and reset. |
+
+Inspect `prepare.log`, `build.log`, `run.log` and `reopen.log` in the host. Both launches must exit successfully within 120 seconds each and report their own pass marker. A warning about reading the backup for `Wallet/b` is expected. The GitHub EditMode workflow does not run this script. This covers scenarios on macOS; other targets need their own builds.

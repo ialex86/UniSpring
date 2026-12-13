@@ -8,8 +8,8 @@ proxies as ordinary C# instead; your code does not change.
 
 **Status:** EditMode tests compile the generated code and run it in the editor.
 `Tests~/il2cpp-smoke.sh` builds a macOS IL2CPP player with high stripping and
-checks DI, transactions, repositories, a catalog, events, ticks, lifecycle, an
-enum-keyed strategy registry and the file store in it. Other targets (iOS,
+runs the [two-process end-to-end test](testing.md#macos-il2cpp-end-to-end-test),
+including a cold restart and recovery from damaged files. Other targets (iOS,
 Android, consoles, WebGL) have not been built yet.
 
 ## What you have to do

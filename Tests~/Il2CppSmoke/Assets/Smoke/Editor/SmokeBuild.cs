@@ -19,6 +19,9 @@ namespace UniSpringSmoke.Editor
             PlayerSettings.SetScriptingBackend(target, ScriptingImplementation.IL2CPP);
             PlayerSettings.SetManagedStrippingLevel(target, ManagedStrippingLevel.High);
             PlayerSettings.productName = "UniSpringSmoke";
+            var settings = ScriptableObject.CreateInstance<PlayerSettingsAsset>();
+            settings.Capacity = 37;
+            AssetDatabase.CreateAsset(settings, "Assets/Resources/PlayerSettingsAsset.asset");
 
             var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             new GameObject("Smoke").AddComponent<SmokeRunner>();
@@ -32,6 +35,10 @@ namespace UniSpringSmoke.Editor
         /// <summary>Step 2 (a fresh editor, so the generated files are imported): the macOS IL2CPP player.</summary>
         public static void Player()
         {
+            var target = NamedBuildTarget.Standalone;
+            if (PlayerSettings.GetScriptingBackend(target) != ScriptingImplementation.IL2CPP ||
+                PlayerSettings.GetManagedStrippingLevel(target) != ManagedStrippingLevel.High)
+                throw new InvalidOperationException("Expected IL2CPP with High stripping.");
             var output = Environment.GetEnvironmentVariable("UNISPRING_SMOKE_OUTPUT") ?? "Build/UniSpringSmoke.app";
             var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions
             {

@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
+using ShopExample;
 using UniSpring.DependencyInjection;
 using UniSpring.Background;
 using UniSpring.Transactions;
@@ -42,11 +43,23 @@ namespace UniSpringSmoke
         Task<SmokeOther> OnMain();
         Task Plain();
         Task Faulted(Task gate);
+        Task Change(string key, Task gate, CancellationToken token);
     }
 
     [Service]
     public sealed class TaskSmoke : ITaskSmoke
     {
+        private readonly IWalletDocument m_Wallet;
+        public TaskSmoke(IWalletDocument wallet) => m_Wallet = wallet;
+
+        [Synchronized(Key = "key"), Transactional]
+        public async Task Change(string key, Task gate, CancellationToken token)
+        {
+            m_Wallet.Save(new Wallet(5));
+            await gate;
+            token.ThrowIfCancellationRequested();
+        }
+
         [SingleFlight(Key = "key")]
         [Synchronized(Key = "key")]
         [Transactional(RollbackOnError = true)]
@@ -111,11 +124,12 @@ namespace UniSpringSmoke
     {
         public int Ticks;
         public int Starts;
+        public int Stops, Fixed, Late;
         public string Strategy;
     }
 
     [Component]
-    public sealed class SmokeTicker : ITickable, ILifecycle
+    public sealed class SmokeTicker : ITickable, ILateTickable, IFixedTickable, ILifecycle
     {
         private readonly SmokeCounters m_Counters;
 
@@ -127,11 +141,11 @@ namespace UniSpringSmoke
         }
 
         public void Tick(float deltaTime) => m_Counters.Ticks++;
+        public void LateTick(float deltaTime) => m_Counters.Late++;
+        public void FixedTick(float deltaTime) => m_Counters.Fixed++;
 
         public void Start() => m_Counters.Starts++;
 
-        public void Stop()
-        {
-        }
+        public void Stop() => m_Counters.Stops++;
     }
 }

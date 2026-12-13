@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Builds a macOS IL2CPP player (high stripping) from the Persistent Shop sample plus a smoke runner, runs it,
-# and checks that DI, generated proxies, transactions, repositories, the catalog, events, ticks, lifecycle,
-# an enum-keyed strategy registry and the file store work there. Needs the Mac IL2CPP module and Xcode tools.
+# Build a high-stripping macOS IL2CPP player and run the write and cold-restart E2E phases.
 #
 # Usage:
 #   Tests~/il2cpp-smoke.sh [/path/to/Unity]
@@ -25,6 +23,11 @@ mkdir -p "$HOST/Assets/Shop"
 cp -R "$PACKAGE_ROOT/Samples~/PersistentShop/Runtime" "$HOST/Assets/Shop/Runtime"
 cp -R "$PACKAGE_ROOT/Samples~/PersistentShop/Resources" "$HOST/Assets/Shop/Resources"
 cp -R "$PACKAGE_ROOT/Tests~/Il2CppSmoke/Assets/Smoke" "$HOST/Assets/Smoke"
+# Only the disposable copy of the sample uses this project's isolated save root.
+sed -i '' 's/Application.persistentDataPath/Environment.GetEnvironmentVariable("UNISPRING_TEST_ROOT")/' "$HOST/Assets/Shop/Runtime/ShopSetup.cs"
+grep -q UNISPRING_TEST_ROOT "$HOST/Assets/Shop/Runtime/ShopSetup.cs" || exit 1
+mkdir -p "$HOST/Assets/Resources"
+echo 'root = Debug' > "$HOST/Assets/Resources/logging.properties.txt"
 cat > "$HOST/Packages/manifest.json" <<JSON
 {
     "dependencies": {
@@ -39,8 +42,10 @@ echo "== 1/3 prepare (IL2CPP settings, scene, generated proxies)"
 "$UNITY" -batchmode -nographics -quit -projectPath "$HOST" -buildTarget OSXUniversal \
     -executeMethod UniSpringSmoke.Editor.SmokeBuild.Prepare -logFile "$HOST/prepare.log" \
     || { echo "prepare failed, see $HOST/prepare.log" >&2; exit 1; }
-ls "$HOST"/Assets/Shop/Runtime/UniSpring.Generated.cs >/dev/null \
-    || { echo "no generated proxies in Assets/Shop/Runtime, see $HOST/prepare.log" >&2; exit 1; }
+for folder in "$HOST/Assets" "$HOST/Assets/Shop/Runtime"; do
+    [[ -s "$folder/UniSpring.Generated.cs" ]] \
+        || { echo "no generated proxies in $folder, see $HOST/prepare.log" >&2; exit 1; }
+done
 
 echo "== 2/3 build the IL2CPP player"
 UNISPRING_SMOKE_OUTPUT="$HOST/Build/UniSpringSmoke.app" \
@@ -48,24 +53,38 @@ UNISPRING_SMOKE_OUTPUT="$HOST/Build/UniSpringSmoke.app" \
     -executeMethod UniSpringSmoke.Editor.SmokeBuild.Player -logFile "$HOST/build.log" \
     || { echo "build failed, see $HOST/build.log" >&2; exit 1; }
 
-echo "== 3/3 run it"
-set +e
-"$HOST/Build/UniSpringSmoke.app/Contents/MacOS/UniSpringSmoke" -batchmode -nographics -logFile "$HOST/run.log" &
-PLAYER=$!
-for _ in $(seq 1 120); do
-    kill -0 "$PLAYER" 2>/dev/null || break
-    sleep 1
+export UNISPRING_TEST_ROOT="$(cd "$HOST" && pwd)/Saves"
+unset UNISPRING_LOG_CONFIG UNISPRING_PROFILES
+run_player() {
+    local phase="$1" log="$HOST/$1.log" code=0
+    echo "== 3/3 run: $phase"
+    "$HOST/Build/UniSpringSmoke.app/Contents/MacOS/UniSpringSmoke" \
+        -batchmode -nographics -logFile "$log" "-$phase" > "$HOST/$phase.stdout" 2>&1 &
+    local player=$!
+    for _ in $(seq 1 120); do
+        kill -0 "$player" 2>/dev/null || break
+        if [[ -f "$log" ]] && grep -Eq 'Exception:|Assertion failed' "$log"; then break; fi
+        sleep 1
+    done
+    if kill -0 "$player" 2>/dev/null; then
+        echo "player exception or 120 s timeout, see $log" >&2
+        kill -KILL "$player" || true
+        wait "$player" || true
+        exit 1
+    fi
+    wait "$player" || code=$?
+    grep "SMOKE" "$log" || true
+    if [[ $code -ne 0 ]] || ! grep -q "UNISPRING SMOKE PASSED $phase" "$log" || grep -Eq 'SMOKE FAIL|Exception:|Assertion failed' "$log"; then
+        echo "IL2CPP E2E FAILED (exit $code), see $log" >&2
+        exit 1
+    fi
+}
+run_player run
+# DocumentFiles encodes IDs as UTF-8 hex: "a" has no backup, "b" has one.
+for id in 61 62; do
+    file="$UNISPRING_TEST_ROOT/UniSpringShopTutorial/Wallet/$id.doc"
+    [[ -s "$file" ]] || { echo "Missing recovery fixture $file" >&2; exit 1; }
+    echo 'truncated' > "$file"
 done
-if kill -0 "$PLAYER" 2>/dev/null; then
-    echo "the player did not quit in 120 s; stopping it" >&2
-    kill "$PLAYER"
-fi
-wait "$PLAYER"
-CODE=$?
-set -e
-grep "SMOKE" "$HOST/run.log" || true
-if [[ $CODE -ne 0 ]] || ! grep -q "UNISPRING SMOKE PASSED" "$HOST/run.log"; then
-    echo "IL2CPP smoke test FAILED (exit $CODE), see $HOST/run.log" >&2
-    exit 1
-fi
-echo "IL2CPP smoke test passed"
+run_player reopen
+echo "IL2CPP E2E passed"
